@@ -1,0 +1,2 @@
+# Blank issues stay enabled: the script's "反馈给作者" button opens a prefilled blank issue.
+blank_issues_enabled: true

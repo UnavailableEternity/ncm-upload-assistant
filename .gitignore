@@ -1,0 +1,4 @@
+outputs/
+node_modules/
+tools/fixtures/
+.DS_Store
