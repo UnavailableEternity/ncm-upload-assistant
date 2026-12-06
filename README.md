@@ -16,9 +16,9 @@
 在网易云上传一张专辑，要一首首填曲名，再去找发行信息、搜艺人 ID。Upload Assistant 直接在网易云自己的上传页上帮你做这些事：读音频标签填表，同时查几个资料库，按作品核对艺人，最后逐项检查一遍。**“提交审核”始终由你自己点。**
 
 <p align="center">
-  <img src="docs/images/panel-lookup.png" alt="资料查询" width="360">
+  <img src="docs/images/panel-lookup-refresh.png" alt="资料查询" width="360">
   &nbsp;
-  <img src="docs/images/panel-artists.png" alt="艺人核对" width="360">
+  <img src="docs/images/panel-artists-refresh.png" alt="艺人核对" width="360">
 </p>
 
 ## 功能
