@@ -6,7 +6,7 @@
     // just gets the "＋ 上传专辑" entry in the top bar.
     const UA_SHELL = window.top === window && Boolean(document.querySelector('#g_iframe'));
 
-    const UA_VERSION = '3.1.2';
+    const UA_VERSION = '3.1.3';
 
     // Release and Dev Loader builds may both be enabled by accident. The first
     // instance in a realm owns the page; later ones only report the conflict.
@@ -188,7 +188,7 @@
         discogs: {
             token: '', autoSearch: true, autoFill: true, status: 'idle', message: '', candidates: [], selectedId: null,
             releases: new Map(), queue: Promise.resolve(), lastRequestAt: 0, runId: 0, matchSource: '', confident: false,
-            timer: 0, lastContextKey: '', bandcamp: true, musicbrainz: true, apple: true, deezer: true, vocadb: true, autoCompareTracks: true, sourceFilter: 'all', view: 'merged'
+            timer: 0, lastContextKey: '', bandcamp: true, musicbrainz: true, apple: true, deezer: true, vocadb: true, autoCompareTracks: true, strictNames: false, sourceFilter: 'all', view: 'merged'
         },
         bandcamp: { queue: Promise.resolve(), lastRequestAt: 0, searchVariant: null, idByUrl: new Map(), urlById: new Map() },
         artistCheck: {
@@ -2640,15 +2640,16 @@
         setTimeout(() => { try { syncTrackProgress(); } catch (error) { /* ignore */ } }, 6000);
     }
 
-    function uploadObjectForTask(task) {
+    function uploadObjectForTask(task, tasks = [task]) {
         const file = task?.file;
         if (!file) return null;
-        let best = null;
-        for (const entry of uploadObjects.values()) {
-            if (entry.size !== file.size || (entry.name && entry.name !== file.name)) continue;
-            if (!best || entry.at > best.at) best = entry;
-        }
-        return best;
+        if (tasks.some(other => other !== task && other.file?.size === file.size && other.file?.name === file.name)) return null;
+        const entries = [...uploadObjects.values()].filter(entry => entry.size === file.size);
+        const named = entries.filter(entry => entry.name === file.name);
+        const unnamed = entries.filter(entry => !entry.name);
+        if (named.length === 1 && !unnamed.length) return named[0];
+        if (!named.length && unnamed.length === 1 && !tasks.some(other => other !== task && other.file?.size === file.size)) return unnamed[0];
+        return null;
     }
 
     function syncTrackProgress(tasks = null) {
@@ -2659,12 +2660,12 @@
             let target = 0;
             if (task.status === 'success') target = 100;
             else if (task.status === 'uploading') {
-                const entry = uploadObjectForTask(task);
+                const entry = uploadObjectForTask(task, list);
                 if (entry?.size > 0 && entry.done > 0) target = Math.min(99, Math.floor(22 + 78 * Math.min(1, entry.done / entry.size)));
             }
             if (!(target > shown + 1 || (target === 100 && shown < 100))) continue;
             if (target === 100) {
-                const entry = uploadObjectForTask(task);
+                const entry = uploadObjectForTask(task, list);
                 // NetEase's own last chunk reply always brings a normal upload to 100 %
                 // before it is marked finished, so a finished row under 100 % is the case.
                 log('Upload', `"${task.file?.name || ''}" finished but its bar did not reach 100% (showed ${shown}%); set to 100%`, entry ? { size: entry.size, chunks: entry.chunks, repliesBehind: entry.replies } : 'no chunks seen');
@@ -3061,6 +3062,7 @@
             state.discogs.deezer = raw.deezer !== false;
             state.discogs.vocadb = raw.vocadb !== false;
             state.discogs.autoCompareTracks = raw.autoCompareTracks !== false;
+            state.discogs.strictNames = raw.strictNames === true;
             state.discogs.view = raw.view === 'sources' ? 'sources' : 'merged';
         } catch (error) { log('Discogs', 'Settings read failed', error); }
     }
@@ -3069,7 +3071,7 @@
         try {
             localStorage.setItem(DISCOGS_SETTINGS_KEY, JSON.stringify({
                 token: state.discogs.token, autoSearch: state.discogs.autoSearch, autoFill: state.discogs.autoFill, bandcamp: state.discogs.bandcamp,
-                musicbrainz: state.discogs.musicbrainz, apple: state.discogs.apple, deezer: state.discogs.deezer, vocadb: state.discogs.vocadb, autoCompareTracks: state.discogs.autoCompareTracks, view: state.discogs.view
+                musicbrainz: state.discogs.musicbrainz, apple: state.discogs.apple, deezer: state.discogs.deezer, vocadb: state.discogs.vocadb, autoCompareTracks: state.discogs.autoCompareTracks, strictNames: state.discogs.strictNames, view: state.discogs.view
             }));
         } catch (error) { log('Discogs', 'Settings save failed', error); }
     }
@@ -3250,7 +3252,9 @@
         // On the page, the rows' order is the one you see (and may have
         // dragged into place); before any row exists the tags decide.
         const tracks = assigned.length ? listed : tagOrderTracks(listed);
-        const tags = entries.map(entry => entry.tags || {});
+        // Album metadata must not flip on a tied tag vote when rows are dragged.
+        const keyedTags = new Map(entries.map(entry => [entry.key, entry.tags || {}]));
+        const tags = tagOrderTracks(listed).map(track => keyedTags.get(track.key));
         const mostCommon = values => majorityTagValue(values, entries.length);
         const albumInput = getAlbumNameInput();
         const tagAlbum = mostCommon(tags.map(item => item.album));
@@ -3320,6 +3324,8 @@
     // else does. With nothing to compare (no titles, no durations) and the
     // same number of tracks, tracks pair by position as before, marked weak.
     // The comparison, "采用" and "应用到曲目" all use this one map.
+    const genericTrackTitle = title => /^(?:track|曲目|音轨)?0*\d+(?:(?:flac|wav|mp3|ape|m4a))?$/i.test(normalizeForMatch(title));
+
     function alignReleaseTracks(remote, local) {
         const n = remote.length;
         const m = local.length;
@@ -3353,9 +3359,14 @@
             const clash = open.some(i => {
                 const file = local[i];
                 const track = remote[i];
-                if (file.duration && track.duration && Math.abs(file.duration - track.duration) > 20) return true;
+                const a = normalizeForMatch(track.title);
+                const b = normalizeForMatch(file.title);
+                const meaningfulTitles = a && b && !file.fromFileName && !genericTrackTitle(a) && !genericTrackTitle(b);
+                const gap = file.duration && track.duration ? Math.abs(file.duration - track.duration) : null;
+                if (gap !== null && (gap > 20 || (meaningfulTitles && a !== b && gap > 5))) return true;
                 const position = releaseTrackNumber(track.position);
                 if (position.no && file.trackNo && position.no !== Number(file.trackNo)) return true;
+                if (position.disc && file.discNo && position.disc !== Number(file.discNo)) return true;
                 const key = normalizeForMatch(file.title);
                 return Boolean(key) && remote.some((other, k) => k !== i && normalizeForMatch(other.title) === key);
             });
@@ -3800,6 +3811,7 @@
     async function bandcampArtistWorks(item) {
         const release = selectedDiscogsRelease();
         let root = '';
+        let searchedOne = false;
         if (release?.source === 'bandcamp' && item.roles.has('album') && !release.labels?.length && release.uri) root = new URL(release.uri).origin;
         if (!root && item.mb?.bandcamp?.length) { root = item.mb.bandcamp[0]; item.bandcampVia = 'MusicBrainz'; }
         if (!root) {
@@ -3807,7 +3819,7 @@
             const bands = await bandcampSearch(item.name, 'b');
             const same = bands.filter(entry => !entry.isLabel && names.includes(normalizeArtistName(entry.name)) && BANDCAMP_ROOT.test(entry.root || ''));
             if (!same.length) return [];
-            if (same.length === 1) root = same[0].root;
+            if (same.length === 1) { root = same[0].root; searchedOne = true; }
             else {
                 // Several same-name bands: only the one whose discography has this album.
                 const albumKeys = new Set(titleKeys(discogsAlbumContext().album));
@@ -3825,7 +3837,14 @@
             }
         }
         item.bandcampRoot = root;
-        return bandcampWorksAt(root);
+        const works = await bandcampWorksAt(root);
+        // The only same-name page, found by name alone: the one credited here
+        // when its discography holds this album; otherwise the tie check decides.
+        if (searchedOne && works.length && state.discogs.strictNames) {
+            const albumKeys = new Set(titleKeys(discogsAlbumContext().album));
+            if (!works.some(work => titleKeys(work.title).some(key => albumKeys.has(key)))) item.worksUnconfirmed = 1;
+        }
+        return works;
     }
 
     const BANDCAMP_ROOT = /^https:\/\/[a-z0-9-]+\.bandcamp\.com$/i;
@@ -3942,7 +3961,7 @@
         return {
             id: release.id, source: release.source || 'discogs', title: release.title, artists: (release.artists || []).map(artist),
             year: release.year || '', released: release.released || '', country: release.country || '', master_id: release.master_id || null,
-            labels: (release.labels || []).map(label => ({ name: label.name, catno: label.catno || '' })),
+            labels: (release.labels || []).map(label => ({ name: label.name, catno: label.catno || '', ...(label.id ? { id: label.id } : {}), ...(label.mbid ? { mbid: label.mbid } : {}) })),
             formats: (release.formats || []).map(format => ({ name: format.name, descriptions: format.descriptions || [] })),
             tracklist: (release.tracklist || []).map(track), genres: release.genres || [], styles: release.styles || [],
             thumb: release.thumb || release.images?.[0]?.uri150 || '', images: release.images?.length ? [{ uri: release.images[0].uri || '', uri150: release.images[0].uri150 || '' }] : [],
@@ -4149,7 +4168,7 @@
             id: `mb:${data.id}`, source: 'musicbrainz', title: normalizeText(data.title),
             artists: mbCredit(data['artist-credit']).map(part => ({ name: part.name, mbid: part.mbid })),
             year: Number(date.slice(0, 4)) || '', released: /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : '', country: data.country || '',
-            labels: (data['label-info'] || []).map(info => ({ name: normalizeText(info.label?.name || ''), catno: normalizeText(info['catalog-number'] || '') })).filter(label => label.name || label.catno),
+            labels: (data['label-info'] || []).map(info => ({ name: normalizeText(info.label?.name || ''), catno: normalizeText(info['catalog-number'] || ''), mbid: info.label?.id || '' })).filter(label => label.name || label.catno),
             formats: [{ name: formats.join(' + ') || 'Release', descriptions: types }],
             tracklist, genres: [], styles: [],
             thumb: caa.front ? `https://coverartarchive.org/release/${data.id}/front-250` : '',
@@ -5625,14 +5644,14 @@
             // Case / punctuation-only differences still match, but can be adopted.
             const styleDiff = Boolean(mine && titleOk && normalizeText(mine.title) !== normalizeText(track.title));
             const adopt = mine && (!titleOk || styleDiff) ? `<button class="ua-mini ua-adopt" type="button" data-action="adopt-title" data-index="${index}" title="把本地曲名改成资料库曲名">采用</button>` : '';
-            return { stateName, titleDiff: Boolean(mine && (!titleOk || styleDiff)), html: `
+            return { stateName, titleDiff: Boolean(mine && !map.weak.has(index) && (!titleOk || styleDiff)), html: `
                 <div class="ua-track" data-state="${stateName}">
                     <span class="ua-track-pos">${escapeArtistHtml(track.position || String(index + 1))}</span>
                     <span class="ua-track-main">
                         <span class="ua-track-title">${escapeArtistHtml(track.title)}</span>${artists}
                         ${mine && !titleOk ? `<span class="ua-track-local">本地：${escapeArtistHtml(mine.title)}</span>` : ''}
                         ${styleDiff ? `<span class="ua-track-local ua-track-style">本地：${escapeArtistHtml(mine.title)}（大小写或标点不同）</span>` : ''}
-                        ${mine && map.weak.has(index) ? '<span class="ua-track-local">按位置对应：两边都没有能比对的曲名或时长</span>' : ''}
+                        ${mine && map.weak.has(index) ? '<span class="ua-track-local">仅按位置暂配，请逐首核对；不会批量采用</span>' : ''}
                         ${!mine ? '<span class="ua-track-local">本地没有对应曲目</span>' : ''}
                     </span>
                     <span class="ua-track-time" title="${mine?.duration ? `本地 ${formatSeconds(mine.duration)}` : ''}">${formatSeconds(track.duration) || '–'}${timeOk === false ? ` <b>本地 ${formatSeconds(mine.duration)}</b>` : ''}</span>
@@ -5764,7 +5783,7 @@
         const map = alignReleaseTracks(remote, ctx.tracks);
         const paired = remote.map((track, index) => index).filter(index => map.pairs[index] >= 0);
         const indices = which === 'all'
-            ? paired.filter(index => normalizeText(ctx.tracks[map.pairs[index]].title) !== normalizeText(remote[index].title))
+            ? paired.filter(index => !map.weak.has(index) && normalizeText(ctx.tracks[map.pairs[index]].title) !== normalizeText(remote[index].title))
             : paired.filter(index => index === Number(which));
         if (which !== 'all' && !indices.length) return showToast('这首在本地没有对应的曲目，没有改动', 'info');
         // Rows are found by their file's key, never by position or file name.
@@ -6501,10 +6520,12 @@
         try {
             const release = await loadDiscogsRelease(id);
             const candidate = state.discogs.candidates.find(item => item.id === String(id));
+            if (String(state.discogs.selectedId) !== String(id)) return;
             if (candidate && !candidate.loaded) Object.assign(candidate, discogsSummaryFromRelease(release), { loaded: true }, scoreDiscogsRelease(release, discogsAlbumContext()));
             renderDiscogsPanel();
+            await resolveCircleArtists({ recheck: true }).catch(() => {});
         } catch (error) {
-            setDiscogsStatus('error', error.message || String(error));
+            if (String(state.discogs.selectedId) === String(id)) setDiscogsStatus('error', error.message || String(error));
         }
     }
 
@@ -8492,8 +8513,8 @@
             try { compilation = isVariousContext(discogsAlbumContext()); } catch (error) { compilation = false; }
             const vaInAlbum = artists.some(isVaValue);
             const vaRows = uniqueRows.filter(row => (row?.artistRepVos || []).some(artist => Number(artist?.artistId) === VA_ARTIST_ID)).length;
-            const circle = state.circleArtists?.list?.[0];
-            if (circle && vaInAlbum) add('warn', '专辑艺人', `厂牌“${circle.name}”有网易云歌手页（${circle.id}），厂牌专辑常挂在它下面。换掉 Various Artists 吗？`, 'artists-tab',
+            const circle = verifiedCircleArtist(artists);
+            if (circle && vaInAlbum) add('warn', '专辑艺人', `所选资料版本把厂牌“${circle.name}”列为专辑艺人。网易云同名歌手页（${circle.id}）上有这个厂牌目录里的 ${circle.proof.length} 张专辑（${circle.proof.slice(0, 2).join('、')}），核对后可替换 Various Artists。`, 'artists-tab',
                 { action: 'use-circle-artist', label: '换成厂牌', value: String(circle.id) });
             else if (!compilation && vaInAlbum) add('warn', '专辑艺人', '还是开页时占位的 Various Artists。不是合辑的话，请在“艺人”里换成真正的艺人', 'artists-tab');
             else if (!compilation && vaRows) add('warn', '曲目艺人', `${vaRows} 首曲目的艺人还是占位的 Various Artists`, 'artists-tab');
@@ -8941,8 +8962,14 @@
         window.addEventListener('resize', place);
     }
 
-    function artistBasisKey() {
-        return `${state.discogs.status === 'ready' ? state.discogs.selectedId : ''}|${cache.size}`;
+    function artistBasisKey(ctx = discogsAlbumContext(), release = selectedDiscogsRelease()) {
+        if (release && release.source !== 'apple') {
+            const ids = artist => [normalizeArtistName(artist.name), artist.id || '', artist.mbid || '', artist.anv || ''];
+            return JSON.stringify(['release', release.id, (release.artists || []).map(ids),
+                discogsTracks(release).map(track => [normalizeForMatch(track.title), track.artistRefs.map(ids)])]);
+        }
+        return JSON.stringify(['tags', normalizeArtistName(ctx.artist),
+            ctx.tracks.map(track => JSON.stringify([track.key || '', trackCreditNames(track).map(normalizeArtistName).sort()])).sort()]);
     }
 
     // =========================================================
@@ -9034,7 +9061,7 @@
             || (mbid && refList(entry, 'mb').length && !refList(entry, 'mb').includes(mbid)));
         const fits = byName.filter(entry => !elsewhere(entry));
         const ids = [...new Set(fits.map(entry => entry.artistId))];
-        if (ids.length === 1) return fits.some(entry => entry.namesake) ? { tier: 'hint', reason: 'namesake', entry: fits[0] } : { tier: 'name', entry: fits[0] };
+        if (ids.length === 1) return item.sharedCreditName || fits.some(entry => entry.namesake) ? { tier: 'hint', reason: 'namesake', entry: fits[0] } : { tier: 'name', entry: fits[0] };
         if (ids.length > 1) return { tier: 'hint', reason: 'several', entry: fits[0], count: ids.length };
         return { tier: 'hint', reason: 'refs', entry: byName[0] };
     }
@@ -9129,22 +9156,24 @@
 
     // Build the list of artists to verify, from the selected Discogs release
     // (album + per-track credits) or, without one, from the audio tags.
-    function collectArtistItems() {
+    function collectArtistItems(components) {
         const release = selectedDiscogsRelease();
-        const ctx = discogsAlbumContext();
+        const ctx = discogsAlbumContext(components);
         const items = new Map();
-        const add = (key, clean, { discogsId = null, mbid = '', anv = '', role, track = null }) => {
+        const add = (key, clean, { discogsId = null, mbid = '', anv = '', role, track = null, fileKey = '', sharedCreditName = false }) => {
             let item = items.get(key);
             if (!item) {
-                const previous = state.artistCheck.items.find(old => old.key === key);
-                item = previous ? { ...previous, roles: new Set(), tracks: [] } : {
-                    key, name: clean, discogsId, aliases: new Set(), roles: new Set(), tracks: [], status: 'pending',
+                const previous = state.artistCheck.items.find(old => old.key === key && !(discogsId && old.discogsId && String(discogsId) !== String(old.discogsId)) && !(mbid && old.mbid && mbid !== old.mbid));
+                item = previous ? { ...previous, aliases: new Set(previous.aliases || []), roles: new Set(), tracks: [], fileKeys: new Set(), sharedCreditName: false } : {
+                    key, name: clean, discogsId, aliases: new Set(), roles: new Set(), tracks: [], fileKeys: new Set(), status: 'pending',
                     candidates: null, chosenId: null, chosenName: '', confidence: '', note: ''
                 };
                 items.set(key, item);
             }
             if (anv && normalizeArtistName(anv) !== normalizeArtistName(clean)) item.aliases.add(cleanDiscogsName(anv));
             if (mbid && !item.mbid) item.mbid = mbid;
+            if (fileKey) item.fileKeys.add(fileKey);
+            if (sharedCreditName) item.sharedCreditName = true;
             item.roles.add(role);
             if (track !== null && !item.tracks.includes(track)) item.tracks.push(track);
         };
@@ -9174,7 +9203,7 @@
             state.artistCheck.trackCount = discogsTracks(release).length;
         } else {
             for (const name of splitFeatCredit(ctx.artist)) credit(name, { role: 'album' });
-            ctx.tracks.forEach((track, index) => { for (const name of trackCreditNames(track)) credit(name, { role: 'track', track: index }); });
+            ctx.tracks.forEach((track, index) => { for (const name of trackCreditNames(track)) credit(name, { role: 'track', track: index, fileKey: track.key }); });
             state.artistCheck.basis = 'tags';
             state.artistCheck.trackCount = ctx.tracks.length;
         }
@@ -9194,16 +9223,13 @@
             creditedOn.get(entry.track).add(entry.norm);
             if (entry.anv) creditedOn.get(entry.track).add(normalizeArtistName(cleanDiscogsName(entry.anv)));
         }
-        // A Discogs id is the key; a MusicBrainz id only when the name is
-        // shared by several ids on this album (one id per name keeps the name
-        // key, as before). A name without an id joins the one identity it
-        // stands for here; shared by several, it stays apart for you to decide.
+        // Explicit source identity survives a release switch. An id-less
+        // credit may join a single identified person, but not two namesakes.
         const keyFor = entry => {
             if (entry.discogsId) return `d:${entry.discogsId}`;
+            if (entry.mbid) return `m:${entry.mbid}`;
             const ids = identities.get(entry.norm);
-            if (entry.mbid) return ids && ids.size > 1 ? `m:${entry.mbid}` : `n:${entry.norm}`;
-            if (ids?.size === 1) { const only = [...ids][0]; return only.startsWith('d:') ? only : `n:${entry.norm}`; }
-            return `n:${entry.norm}`;
+            return ids?.size === 1 ? [...ids][0] : `n:${entry.norm}`;
         };
         for (const entry of credits) {
             if (entry.fromTitle) {
@@ -9211,11 +9237,21 @@
                 const pieces = entry.clean.split(CREDIT_LIST_SEP).map(normalizeArtistName).filter(Boolean);
                 if (named && (named.has(entry.norm) || (pieces.length && pieces.every(piece => named.has(piece))))) continue;
             }
-            add(keyFor(entry), entry.clean, entry);
+            add(keyFor(entry), entry.clean, { ...entry, sharedCreditName: (identities.get(entry.norm)?.size || 0) > 1 });
         }
         state.artistCheck.localCount = ctx.tracks.length;
         const list = [...items.values()];
         for (const item of list) {
+            if (item.sharedCreditName && item.library?.tier === 'name') {
+                if (item.chosenId === item.library.id && !item.manualChosen) {
+                    item.chosenId = null;
+                    item.chosenName = '';
+                    item.autoChosen = false;
+                    item.status = 'pending';
+                    item.confidence = '';
+                }
+                item.library = { ...item.library, tier: 'hint', reason: 'namesake' };
+            }
             // Once per item: a pick you cleared, or one the check refuted, stays cleared.
             if (item.libraryTried || item.chosenId || item.newName) continue;
             item.libraryTried = true;
@@ -9230,6 +9266,7 @@
             else if (item.status === 'pending') item.status = 'library';
         }
         state.artistCheck.items = list;
+        state.artistCheck.basisKey = artistBasisKey(ctx, release);
         return list;
     }
 
@@ -9251,17 +9288,27 @@
             const result = await discogsRequest(`/database/search?${new URLSearchParams({ type: 'artist', q: name, per_page: '10' })}`);
             return (result?.results || []).filter(entry => normalizeArtistName(cleanDiscogsName(entry.title)) === normalizeArtistName(name)).map(entry => String(entry.id));
         });
-        if (ids.length <= 1) return ids[0] || null;
+        if (!ids.length) return null;
         const ctx = discogsAlbumContext();
         const albumKeys = new Set(titleKeys(ctx.album));
         const labelKey = normalizeForMatch(ctx.label || '');
+        const touchesAlbum = works => works.some(work => titleKeys(work.title).some(key => albumKeys.has(key)) || (labelKey && work.labelKey === labelKey));
+        if (ids.length === 1) {
+            // One artist of that name is still only a name: they are the one
+            // credited here when their works hold this album or its label.
+            // Otherwise their works are compared but cannot make "高" alone.
+            if (!state.discogs.strictNames) return ids[0];
+            const touched = albumKeys.size || labelKey ? await discogsWorksAround(ids[0]).then(touchesAlbum).catch(() => false) : false;
+            if (item) item.discogsNameOnly = !touched;
+            return ids[0];
+        }
         if (!albumKeys.size && !labelKey) { if (item) item.discogsAmbiguous = ids.length; return null; }
         const picked = await cached(state.artistCheck.cache.discogsArtistByName, `${normalizeArtistName(name)}|${[...albumKeys].join(',')}|${labelKey}`, async () => {
             const fits = [];
             let failed = false;
             for (const id of ids.slice(0, 4)) {
                 const works = await discogsWorksAround(id).catch(() => { failed = true; return []; });
-                if (works.some(work => titleKeys(work.title).some(key => albumKeys.has(key)) || (labelKey && work.labelKey === labelKey))) fits.push(id);
+                if (touchesAlbum(works)) fits.push(id);
             }
             // A failed request proves nothing: keep it out of the cache.
             return { id: fits.length === 1 ? fits[0] : null, failed, partial: failed && fits.length !== 1 };
@@ -9395,10 +9442,11 @@
 
     function existingReference() {
         const ctx = discogsAlbumContext();
-        if (ctx.tracks.length) return { ctx, tracks: ctx.tracks.map(track => ({ title: track.title, duration: track.duration, fromFileName: track.fromFileName })) };
+        const identity = { release: selectedDiscogsRelease()?.id || '', labels: circleNames(), artists: existingArtistIds() };
+        if (ctx.tracks.length) return { ctx, identity, tracks: ctx.tracks.map(track => ({ title: track.title, duration: track.duration, fromFileName: track.fromFileName })) };
         const release = selectedDiscogsRelease();
         const tracks = release ? discogsTracks(release).map(track => ({ title: track.title, duration: track.duration })) : [];
-        return { ctx: { ...ctx, album: ctx.album || normalizeText(release?.title || ''), artist: ctx.artist || (release ? discogsSummaryFromRelease(release).artist : '') }, tracks };
+        return { ctx: { ...ctx, album: ctx.album || normalizeText(release?.title || ''), artist: ctx.artist || (release ? discogsSummaryFromRelease(release).artist : '') }, identity, tracks };
     }
 
     // NetEase stores the release day as a China-time timestamp.
@@ -9417,8 +9465,24 @@
     // Same titles in any order, or the same lengths at the same positions
     // (titles there are often translated or retyped).
     function compareExistingTracks(mine, theirs) {
-        const keys = new Set(mine.flatMap(titleMatchKeys).filter(key => key.length >= 2));
-        const titles = theirs.filter(song => keys.has(normalizeForMatch(song.name))).length;
+        const positionsByName = new Map();
+        for (const [i, track] of mine.entries()) {
+            for (const key of new Set(titleMatchKeys(track))) {
+                if (!key) continue;
+                if (!positionsByName.has(key)) positionsByName.set(key, []);
+                positionsByName.get(key).push(i);
+            }
+        }
+        const matched = new Map();
+        const find = (song, seen) => {
+            for (const i of positionsByName.get(normalizeForMatch(song.name)) || []) {
+                if (seen.has(i)) continue;
+                seen.add(i);
+                if (!matched.has(i) || find(matched.get(i), seen)) { matched.set(i, song); return true; }
+            }
+            return false;
+        };
+        const titles = theirs.filter(song => find(song, new Set())).length;
         const times = theirs.filter((song, index) => mine[index]?.duration && song.duration && Math.abs(mine[index].duration - song.duration) <= 3).length;
         return { titles, times, best: Math.max(titles, times) };
     }
@@ -9436,18 +9500,21 @@
         return entry.titleScore === 2 ? 'namesake' : '';
     }
 
+    function existingArtistIds() {
+        return [...new Set([...(state.artistCheck.items || []).filter(item => item.roles?.has('album') && item.chosenId).map(item => Number(item.chosenId)),
+            Number(pageArtistId())].filter(id => id > 0 && id !== VA_ARTIST_ID))];
+    }
+
     function existingKey(ref) {
-        if (ref.ctx.album) return [normalizeForMatch(ref.ctx.album), normalizeArtistName(ref.ctx.artist || ''), ref.tracks.length].join('|');
-        // No album name: the tracks alone (titles and lengths) can still find it.
-        const timed = ref.tracks.filter(track => track.duration);
-        return ref.tracks.length >= 3 && timed.length >= 3 ? ['tracks', ref.tracks.length, timed.map(track => Math.round(track.duration)).join('.')].join('|') : '';
+        if (!ref.ctx.album && (ref.tracks.length < 3 || ref.tracks.filter(track => track.duration).length < 3)) return '';
+        return JSON.stringify([normalizeForMatch(ref.ctx.album), normalizeArtistName(ref.ctx.artist || ''),
+            ref.identity || {}, ref.tracks.map(track => [titleMatchKeys(track), Number(track.duration) || 0])]);
     }
 
     // A label's (or doujin circle's) album is often filed under the label's
     // NetEase artist page instead of Various Artists (streaming deliveries land
-    // on VA and get moved later). Whatever the genre: when the album artist is
-    // still VA and a label from the tags or the chosen release has an exact,
-    // unique NetEase artist name, the check page asks whether to switch.
+    // on VA and get moved later). Exact-name label results help search,
+    // but a release's label alone isn't evidence of an album artist credit.
     const CIRCLE_SKIP = /^(?:not on label|no label|self[- ]?released|independent|none|n\/a|unknown|自主制作盤?|個人制作|自主発売)$/i;
 
     function circleNames() {
@@ -9462,22 +9529,28 @@
     async function resolveCircleArtists({ recheck = false } = {}) {
         const names = circleNames();
         const key = names.join('|');
-        const c = state.circleArtists ||= { key: null, list: [], pending: null };
-        if (c.key === key) return c.pending || c.list;
+        const c = state.circleArtists ||= { key: null, list: [], pending: null, incomplete: false };
+        // "重新检查" also asks the label catalog again.
+        if (recheck && state.circleProof) state.circleProof.key = '';
+        if (c.key === key && (c.pending || !recheck || !c.incomplete)) return c.pending || c.list;
         c.key = key;
         c.list = [];
+        let incomplete = false;
         const pending = (async () => {
             const list = [];
             for (const name of names) {
-                const candidates = await neteaseCandidates(name).catch(() => []);
+                let candidates;
+                try { candidates = await neteaseCandidates(name); } catch (error) { incomplete = true; continue; }
+                if (candidates?.partial) { incomplete = true; continue; }
                 const exact = (candidates || []).filter(item => normalizeArtistName(item.name) === normalizeArtistName(name));
-                if (exact.length === 1 && Number(exact[0].id) !== VA_ARTIST_ID) list.push({ id: Number(exact[0].id), name: exact[0].name, label: name });
+                if (exact.length === 1 && Number(exact[0].id) > 0 && Number(exact[0].id) !== VA_ARTIST_ID) list.push({ id: Number(exact[0].id), name: exact[0].name, label: name });
             }
             return list;
         })();
         c.pending = pending;
         const list = await pending;
-        if (c.key === key) { c.list = list; c.pending = null; }
+        if (c.pending !== pending) return [];
+        Object.assign(c, { list, pending: null, incomplete });
         if (recheck && list.length) {
             const e = state.neteaseExisting;
             if (e?.status === 'done' && !e.results.some(item => item.kind === 'same') && !list.every(item => (e.circleIds || []).includes(item.id))) checkNeteaseExisting({ force: true }).catch(() => {});
@@ -9486,12 +9559,109 @@
         return list;
     }
 
+    function creditedCircleArtist(current, release = selectedDiscogsRelease()) {
+        if (state.placeholderHandled || !Array.isArray(current) || current.length !== 1 || !isVaValue(current[0])) return null;
+        if (!release || !releaseTrusted(release.id) || release.artists?.length !== 1) return null;
+        const credit = release.artists[0];
+        const key = name => normalizeArtistName(cleanDiscogsName(name));
+        const credits = new Set([credit?.name, credit?.anv].map(key).filter(name => name && !VA_NAME.test(name)));
+        const labels = new Set((release.labels || []).map(label => key(typeof label === 'string' ? label : label?.name)).filter(Boolean));
+        const tagged = normalizeText(discogsAlbumContext().label);
+        if (tagged && !CIRCLE_SKIP.test(tagged) && !labels.has(key(tagged))) return null;
+        const resolved = state.circleArtists;
+        if (resolved?.key !== circleNames().join('|')) return null;
+        const eligible = (resolved?.list || []).filter(item => item.id > 0 && item.id !== VA_ARTIST_ID
+            && normalizeArtistName(item.name) === normalizeArtistName(item.label) && credits.has(key(item.label)) && labels.has(key(item.label)));
+        return new Set(eligible.map(item => item.id)).size === 1 ? eligible[0] : null;
+    }
+
+    // Proof that the NetEase page is the label's: two different releases of
+    // the label's own catalog filed there. Same title, and the catalog's main
+    // artist among the album's artists (Bandcamp lists titles only, so there
+    // the album must be filed under the page itself). A same-name page alone
+    // (Room40 → a rapper's page) proves nothing.
+    function circleCatalogMatches(catalog, albums, currentKeys = new Set()) {
+        const matched = new Map();
+        for (const work of catalog || []) {
+            const keys = titleKeys(work.title).filter(key => !currentKeys.has(key));
+            if (!keys.length) continue;
+            const artistKey = VA_NAME.test(normalizeText(work.artist || '')) ? '' : normalizeArtistName(work.artist || '');
+            const album = (albums || []).find(entry => titleKeys(entry.name).some(key => keys.includes(key))
+                && (artistKey ? (entry.artists || []).some(name => normalizeArtistName(name) === artistKey) : entry.main));
+            if (album && !matched.has(keys[0])) matched.set(keys[0], album.name);
+        }
+        return [...matched.values()];
+    }
+
+    function bandcampLabelRoot(release, labelName) {
+        try {
+            const root = new URL(release.uri).origin;
+            const account = root.replace(/^https:\/\//, '').replace(/\.bandcamp\.com$/i, '');
+            return BANDCAMP_ROOT.test(root) && normalizeForMatch(account) === normalizeForMatch(labelName) ? root : '';
+        } catch (error) { return ''; }
+    }
+
+    // The label's own catalog, from the selected release's source: Discogs
+    // label releases, MusicBrainz label releases, or the label's Bandcamp account.
+    async function labelCatalog(release, labelName) {
+        const key = name => normalizeArtistName(cleanDiscogsName(name || ''));
+        const label = (release?.labels || []).find(entry => key(typeof entry === 'string' ? entry : entry?.name) === key(labelName));
+        const source = release?.source || 'discogs';
+        const id = source === 'discogs' ? label?.id : source === 'musicbrainz' ? label?.mbid : source === 'bandcamp' ? bandcampLabelRoot(release, labelName) : '';
+        if (!id) return [];
+        const cache = state.labelCatalogs ||= new Map();
+        const cacheKey = `${source}:${id}`;
+        if (cache.has(cacheKey)) return cache.get(cacheKey);
+        let list = [];
+        if (source === 'discogs' && state.discogs.token) {
+            const data = await discogsRequest(`/labels/${encodeURIComponent(id)}/releases?per_page=100&page=1`);
+            list = (data?.releases || []).map(entry => ({ title: normalizeText(entry.title), artist: cleanDiscogsName(entry.artist || '') }));
+        } else if (source === 'musicbrainz') {
+            const data = await mbRequest(`release?label=${encodeURIComponent(id)}&limit=100&inc=artist-credits`);
+            list = (data?.releases || []).map(entry => ({ title: normalizeText(entry.title), artist: mbCredit(entry['artist-credit']).map(part => part.name + part.joinphrase).join('') }));
+        } else if (source === 'bandcamp') {
+            list = (await bandcampWorksAt(id)).map(work => ({ title: work.title, artist: '' }));
+        }
+        cache.set(cacheKey, list);
+        return list;
+    }
+
+    // The label suggestion shows only once that proof is in (checked once per
+    // release and label; "重新检查" asks again). Until then, and without it, no button.
+    function verifiedCircleArtist(current) {
+        const circle = creditedCircleArtist(current);
+        if (!circle) return null;
+        const release = selectedDiscogsRelease();
+        const key = `${circleNames().join('|')}#${release?.id || ''}#${circle.id}`;
+        const proof = state.circleProof ||= { key: '', status: 'idle', matches: [] };
+        if (proof.key !== key) {
+            Object.assign(proof, { key, status: 'checking', matches: [] });
+            (async () => {
+                const catalog = await labelCatalog(release, circle.label);
+                const albums = catalog.length ? await neteaseAlbums(circle.id) : [];
+                return circleCatalogMatches(catalog, albums, new Set(titleKeys(discogsAlbumContext().album)));
+            })().then(matches => {
+                if (proof.key !== key) return;
+                Object.assign(proof, { status: matches.length >= 2 ? 'ok' : 'no', matches });
+                try { renderPreSubmitCheck(); } catch (error) { /* ignore */ }
+            }, error => {
+                if (proof.key !== key) return;
+                Object.assign(proof, { status: 'failed', matches: [] });
+                log('Circle', 'Label catalog check failed', error);
+            });
+        }
+        return proof.status === 'ok' ? { ...circle, proof: proof.matches } : null;
+    }
+
     function useCircleArtist(value) {
-        const circle = (state.circleArtists?.list || []).find(item => String(item.id) === String(value)) || state.circleArtists?.list?.[0];
         const form = findAlbumFormInstance();
-        if (!circle || !form) return showToast('没有找到厂牌的歌手页或专辑表单', 'error');
         let current = [];
-        try { current = form.getFieldsValue()?.artistIds || []; } catch (error) { current = []; }
+        try { current = form?.getFieldsValue()?.artistIds || []; } catch (error) { current = []; }
+        const circle = verifiedCircleArtist(current);
+        if (pageArtistId() !== VA_ARTIST_ID || !circle || String(circle.id) !== String(value)) {
+            renderPreSubmitCheck();
+            return showToast('厂牌艺人建议已失效，请重新核对当前资料版本', 'info');
+        }
         const kept = current.filter(item => !isVaValue(item));
         const has = kept.some(item => { try { return Number(JSON.parse(item.value).artistId) === circle.id; } catch { return false; } });
         if (!has) kept.push({ value: JSON.stringify({ artistId: circle.id, artistName: circle.name }), label: circle.name });
@@ -9506,10 +9676,16 @@
         const e = state.neteaseExisting ||= { key: '', status: 'idle', results: [], steps: [], runId: 0, refCount: 0, error: '' };
         const ref = existingReference();
         const key = existingKey(ref);
-        if (!key || (!force && e.key === key && e.status !== 'error')) return e;
+        if (!key || (!force && e.key === key && ['checking', 'done'].includes(e.status))) return e;
         const runId = ++e.runId;
         Object.assign(e, { key, status: 'checking', results: [], namesakes: 0, steps: [], skipped: '', refCount: ref.tracks.length, error: '' });
-        const render = () => { if (runId !== e.runId) return; try { renderDiscogsPanel(); } catch (error) { /* ignore */ } };
+        const current = () => {
+            if (runId !== e.runId) return false;
+            if (key === existingKey(existingReference())) return true;
+            if (e.status === 'checking') e.status = 'idle';
+            return false;
+        };
+        const render = () => { if (!current()) return; try { renderDiscogsPanel(); } catch (error) { /* ignore */ } };
         render();
         try {
             const { ctx, tracks } = ref;
@@ -9535,19 +9711,21 @@
             // 1. The album name (then with the artist when nothing fits).
             if (ctx.album) {
                 await searchAlbums(title.bare || ctx.album);
+                if (!current()) return e;
                 e.steps.push('搜专辑名');
             }
-            if (runId !== e.runId) return e;
+            if (!current()) return e;
             const later = async (label, run) => {
-                if (e.skipped) return;
-                try { await run(); } catch (error) { e.skipped = `${label}时网易云提示${/频繁/.test(error.message || '') ? '操作频繁' : '出错'}，后面的步骤没查`; }
+                if (!current() || e.skipped) return;
+                try { await run(); } catch (error) { if (current()) e.skipped = `${label}时网易云提示${/频繁/.test(error.message || '') ? '操作频繁' : '出错'}，后面的步骤没查`; }
             };
-            if (!found() && artist && ctx.album) await later('搜“艺人 + 专辑名”', async () => { await searchAlbums(`${artist} ${title.bare || ctx.album}`); e.steps.push('搜“艺人 + 专辑名”'); });
+            if (!found() && artist && ctx.album) await later('搜“艺人 + 专辑名”', async () => { await searchAlbums(`${artist} ${title.bare || ctx.album}`); if (current()) e.steps.push('搜“艺人 + 专辑名”'); });
             // Doujin albums are often filed under the circle's / label's page.
-            const circles = await resolveCircleArtists().catch(() => []);
+            const circles = await resolveCircleArtists({ recheck: force }).catch(() => []);
+            if (!current()) return e;
             e.circleIds = circles.map(item => item.id);
-            if (!found() && ctx.album && circles.length) await later('搜“厂牌 + 专辑名”', async () => { await searchAlbums(`${circles[0].name} ${title.bare || ctx.album}`); e.steps.push('搜“厂牌 + 专辑名”'); });
-            if (runId !== e.runId) return e;
+            if (!found() && ctx.album && circles.length) await later('搜“厂牌 + 专辑名”', async () => { await searchAlbums(`${circles[0].name} ${title.bare || ctx.album}`); if (current()) e.steps.push('搜“厂牌 + 专辑名”'); });
+            if (!current()) return e;
             // 2. The album artist's NetEase page (a chosen artist that is not
             //    the Various Artists placeholder), and the circle's page.
             const circleIds = new Set(e.circleIds);
@@ -9561,9 +9739,9 @@
                 await later(label, async () => {
                     const albums = await neteaseAlbums(artistId);
                     for (const album of albums) if (albumCloseness(album.name, ctx) > 0) add(album, circleIds.has(artistId) ? '厂牌页' : '艺人页');
-                    e.steps.push(`${label}（${artistId}）`);
+                    if (current()) e.steps.push(`${label}（${artistId}）`);
                 });
-                if (runId !== e.runId) return e;
+                if (!current()) return e;
             }
             // 3. One or two distinctive track titles, when nothing fits yet.
             if (!found() && tracks.length) {
@@ -9581,9 +9759,9 @@
                             if (wanted.has(normalizeForMatch(song.name))) add(song.album, '曲名搜索', (song.artists || [])[0]?.name || '');
                         }
                     }
-                    if (picks.length) e.steps.push(`搜曲名（${picks.length} 首）`);
+                    if (current() && picks.length) e.steps.push(`搜曲名（${picks.length} 首）`);
                 });
-                if (runId !== e.runId) return e;
+                if (!current()) return e;
             }
             // Read the tracks of the most likely candidates and compare.
             const shortlist = [...pool.values()].filter(entry => entry.titleScore > 0 || entry.via.has('曲名搜索'))
@@ -9591,7 +9769,7 @@
             for (const entry of shortlist) {
                 if (!tracks.length) break;
                 const songs = e.skipped ? null : await neteaseAlbumSongs(entry.id).catch(() => null);
-                if (runId !== e.runId) return e;
+                if (!current()) return e;
                 if (!songs) continue;
                 entry.size = songs.length || entry.size;
                 if (songs.albumArtist) entry.artist = songs.albumArtist;
@@ -9604,7 +9782,7 @@
                 .sort((a, b) => EXISTING_RANK[a.kind] - EXISTING_RANK[b.kind] || (b.match?.best || 0) - (a.match?.best || 0)).slice(0, 4);
             e.status = 'done';
         } catch (error) {
-            if (runId !== e.runId) return e;
+            if (!current()) return e;
             e.status = 'error';
             e.error = error.message || String(error);
         }
@@ -9614,7 +9792,7 @@
 
     function existingMarkup() {
         const e = state.neteaseExisting;
-        if (!e?.key || e.status === 'idle') return '';
+        if (!e?.key || e.status === 'idle' || e.key !== existingKey(existingReference())) return '';
         const has = kind => e.results.some(item => item.kind === kind);
         const tone = e.status === 'checking' ? '' : e.status === 'error' ? 'warn' : has('same') ? 'bad' : has('version') || has('maybe') ? 'warn' : 'ok';
         const head = e.status === 'checking' ? '<span class="ua-spinner"></span>正在查网易云上是否已有这张…'
@@ -9644,6 +9822,7 @@
                 const list = page?.songs || [];
                 songs.push(...list.map(song => normalizeText(song.name)));
                 if (!page?.more || !list.length) break;
+                if (offset === 400) songs.sampled = true;
             }
         } catch (error) {
             if (!songs.length) throw error;
@@ -9658,7 +9837,9 @@
             if (songs.length) return songs;
             // Older endpoint: the 50 most popular songs.
             const detail = await neteaseGet(`/api/v1/artist/${artistId}`);
-            return (detail?.hotSongs || []).map(song => normalizeText(song.name));
+            const hot = (detail?.hotSongs || []).map(song => normalizeText(song.name));
+            hot.sampled = true;
+            return hot;
         });
     }
 
@@ -9670,6 +9851,25 @@
     // they only prove "that Bandcamp page = this NetEase page". Look for a tie
     // between that NetEase page and this album: another album of theirs with
     // the same label/circle, or with one of this album's other artists.
+    // This album's own track by this artist (same distinctive title) already
+    // on the NetEase page: that page is tied to this album, not just to a
+    // same-name catalogue. Generic titles ("Intro", "Untitled") never count.
+    async function albumTrackTie(item, candidate) {
+        if (!candidate?.id) return '';
+        const ctx = discogsAlbumContext();
+        const own = new Set([item.name, ...(item.aliases || [])].map(normalizeArtistName).filter(Boolean));
+        const credited = ctx.tracks.filter(track => (track.artists || []).some(name => own.has(normalizeArtistName(name))));
+        const tracks = credited.length ? credited : own.has(normalizeArtistName(ctx.artist || '')) ? ctx.tracks : [];
+        const keys = new Map(tracks.map(track => [distinctiveTrackKey(track.title), track.title]).filter(([key]) => key));
+        if (!keys.size) return '';
+        const songs = await neteaseSongs(candidate.id).catch(() => []);
+        const hit = songs.find(song => keys.has(songMatchKey(song)));
+        if (!hit) return '';
+        // The song itself is a matching track, like any other.
+        addTrackEvidence(candidate, [hit], key => (keys.has(key) ? key : ''));
+        return `网易云 ${candidate.id} 上已经有这张专辑里的《${keys.get(songMatchKey(hit))}》`;
+    }
+
     function albumTieOnNetease(item, albums) {
         const ctx = discogsAlbumContext();
         const release = selectedDiscogsRelease();
@@ -9711,21 +9911,34 @@
         return VERSION_MARK.test(album.name) || VERSION_MARK.test(work.title);
     }
 
+    // A missing middle name can explain a candidate, not prove a person.
+    function shortArtistNameMatch(a, b) {
+        const tokens = value => normalizeText(value).normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase().split(/\s+/);
+        const [short, long] = [tokens(a), tokens(b)].sort((x, y) => x.length - y.length);
+        const person = /^[a-z][a-z'’\-]+$/;
+        const group = /^(?:and|band|choir|ensemble|friends|group|orchestra|quartet|quintet|trio)$/;
+        return short.length === 2 && long.length === 3 && long.every(word => person.test(word) && !group.test(word))
+            && short[0].length >= 3 && short[1].length >= 3 && short[0] === long[0] && short[1] === long[2];
+    }
+
     function nameMatchKind(candidate, item) {
         const names = [item.name, ...item.aliases].map(normalizeArtistName);
         if (names.includes(normalizeArtistName(candidate.name))) return 'exact';
         const others = [candidate.trans, ...(candidate.alias || [])].map(normalizeArtistName).filter(Boolean);
         if (others.some(other => names.includes(other))) return 'alias';
+        const trusted = new Set([item.mb?.name, ...(item.mb?.verifiedAliases || []), item.fullNameVia].map(normalizeArtistName).filter(Boolean));
+        if ([normalizeArtistName(candidate.name), ...others].some(name => trusted.has(name))) return 'alias';
+        if ([item.name, ...item.aliases].some(name => shortArtistNameMatch(name, candidate.name))) return 'short';
         const compact = names.map(normalizeForMatch);
         const candidateKey = normalizeForMatch(candidate.name);
-        if (compact.some(name => name && (candidateKey.includes(name) || name.includes(candidateKey)))) return 'partial';
+        if (candidateKey && compact.some(name => name && (candidateKey.includes(name) || name.includes(candidateKey)))) return 'partial';
         return '';
     }
 
     function scoreArtistCandidates(item) {
         for (const candidate of item.candidates || []) {
             const kind = nameMatchKind(candidate, item);
-            let score = kind === 'exact' ? 30 : kind === 'alias' ? 25 : kind === 'partial' ? 8 : 0;
+            let score = kind === 'exact' ? 30 : kind === 'alias' ? 25 : kind === 'short' ? 16 : kind === 'partial' ? 8 : 0;
             score += Math.min(5, candidate.albumOverlap?.length || 0) * 12;
             score += Math.min(5, candidate.albumOverlapWeak?.length || 0) * 4;
             score += Math.min(5, candidate.trackOverlap?.length || 0) * 6;
@@ -9740,13 +9953,15 @@
         // collaboration page. One unique exact/alias name match is "medium".
         const fullName = candidate => candidate?.nameMatch === 'exact' || candidate?.nameMatch === 'alias';
         const uniqueFullName = fullName(top) && item.candidates.filter(fullName).length === 1;
+        const uniqueShortName = top?.nameMatch === 'short' && item.candidates.filter(candidate => fullName(candidate) || candidate.nameMatch === 'short').length === 1;
+        const checkedNoOverlap = top?.trackEvidenceChecked && top.albumCount > 0 && evidence(top) === 0;
         // Two same-name pages that both hold this artist's works: NetEase has
         // duplicate pages; the user decides which one to bind.
         const rivalPage = item.candidates.slice(1).find(candidate => fullName(candidate) && evidence(candidate) >= 2);
         item.duplicatePages = Boolean(top && fullName(top) && evidence(top) >= 2 && rivalPage);
         if (!top) item.confidence = 'none';
         else if (fullName(top) && evidence(top) >= 2 && evidence(top) > evidence(second) && !item.duplicatePages) item.confidence = 'high';
-        else if (top.nameMatch && (evidence(top) >= 1 || uniqueFullName)) item.confidence = 'medium';
+        else if (top.nameMatch && (evidence(top) >= 1 || (!checkedNoOverlap && (uniqueFullName || uniqueShortName)))) item.confidence = 'medium';
         // Found by the search under another name (an alias NetEase doesn't
         // list) yet holding this artist's works: worth a look, never automatic.
         else if (evidence(top) >= 2) item.confidence = 'medium';
@@ -9754,7 +9969,9 @@
         // The works came from the first of several same-name Bandcamp pages:
         // they may be a namesake's, so the match needs your eye.
         // The same for one unconfirmed namesake on the VocaDB family, Deezer or Apple Music.
-        if (item.worksUnconfirmed && /Bandcamp|VocaDB|TouhouDB|UtaiteDB|Deezer|Apple Music/.test(item.worksSource || '') && item.confidence === 'high') item.confidence = 'medium';
+        if (item.worksUnconfirmed && (item.worksUnconfirmed === 'name' || /Bandcamp|VocaDB|TouhouDB|UtaiteDB|Deezer|Apple Music/.test(item.worksSource || '')) && item.confidence === 'high') item.confidence = 'medium';
+        // The tie to this album was found on one NetEase page: it vouches for that page only.
+        if (item.tieId && top?.id !== item.tieId && item.confidence === 'high') item.confidence = 'medium';
         // An automatic pick lasts only while the evidence still makes it one.
         // Your own picks and the artist library's are never undone here.
         if (item.autoChosen && item.chosenId && (item.confidence !== 'high' || item.chosenId !== top?.id)) {
@@ -9796,6 +10013,7 @@
                 mbid, name: normalizeText(data?.name || ''),
                 discogs: [...new Set(urls.map(url => url.match(/discogs\.com\/(?:[a-z]{2}\/)?artist\/(\d+)/i)?.[1]).filter(Boolean))],
                 bandcamp: [...new Set(urls.map(url => url.match(/^https?:\/\/([a-z0-9-]+)\.bandcamp\.com/i)?.[1]).filter(Boolean).map(sub => `https://${sub.toLowerCase()}.bandcamp.com`))],
+                verifiedAliases: [...new Set((data?.aliases || []).filter(alias => !/search hint/i.test(alias.type || '')).map(alias => normalizeText(alias.name)).filter(Boolean))],
                 aliases: [...new Set([data?.name, ...(data?.aliases || []).map(alias => alias.name)].map(normalizeText).filter(Boolean))]
             };
         });
@@ -9843,7 +10061,10 @@
                 if (works.length) lists.push(works.map(work => ({ ...work, source: label })));
             }
             const withAlbum = lists.filter(hasThisAlbum);
-            if (withAlbum.length === 1) return { source: label, works: withAlbum[0], unconfirmed: false };
+            // A streaming page (Apple Music, Deezer) that holds this album vouches
+            // for that album only: streaming services file namesakes on one page.
+            // The VocaDB family is curated per person.
+            if (withAlbum.length === 1) return { source: label, works: withAlbum[0], unconfirmed: state.discogs.strictNames && /Apple Music|Deezer/.test(label) ? 'page' : false };
             if (same.length === 1 && lists.length === 1) return { source: label, works: lists[0], unconfirmed: true };
             return null;
         };
@@ -9886,6 +10107,35 @@
         return null;
     }
 
+    // A short credit ("Josep Galiana") and the one NetEase page that fits it
+    // is the full form ("Josep Lluís Galiana", a missing middle name): the
+    // NetEase search found it, nothing else fits, so it is the page to check.
+    function uniqueFullFormCandidate(item) {
+        const fitting = (item.candidates || []).filter(candidate => ['exact', 'alias', 'short'].includes(candidate.nameMatch));
+        return fitting.length === 1 && fitting[0].nameMatch === 'short' ? fitting[0] : null;
+    }
+
+    // Works under that full name, for a short credit that found none: Discogs
+    // (same rules as any name: one artist of that name, or the one several
+    // share whose works hold this album or label), then Bandcamp (exactly one
+    // band page of that name).
+    async function fullNameWorks(item, fullName, isCancelled = () => false) {
+        const discogsId = state.discogs.token ? await discogsArtistIdByName(fullName, item).catch(() => null) : null;
+        if (discogsId && !isCancelled()) {
+            const works = await discogsWorks(discogsId, { more: false }).catch(() => []);
+            if (works.length) return { source: 'Discogs', works, discogsId };
+        }
+        if (state.discogs.bandcamp && crossFetchAvailable() && !isCancelled()) {
+            const bands = await bandcampSearch(fullName, 'b').catch(() => []);
+            const same = bands.filter(entry => !entry.isLabel && normalizeArtistName(entry.name) === normalizeArtistName(fullName) && BANDCAMP_ROOT.test(entry.root || ''));
+            if (same.length === 1) {
+                const works = (await bandcampWorksAt(same[0].root).catch(() => [])).map(work => ({ ...work, source: 'Bandcamp' }));
+                if (works.length) return { source: 'Bandcamp', works };
+            }
+        }
+        return null;
+    }
+
     async function resolveArtistItem(item, isCancelled) {
         item.status = 'running';
         try {
@@ -9899,7 +10149,9 @@
             // NetEase lists under that name.
             const script = text => /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/.test(text) ? 'cjk' : 'latin';
             const known = new Set([item.name, ...item.aliases].map(normalizeArtistName));
-            const mbAliases = (item.mb?.aliases || []).filter(alias => !known.has(normalizeArtistName(alias)) && script(alias) !== script(item.name)).slice(0, 2);
+            const mbSearch = [item.mb?.name, ...(item.mb?.verifiedAliases || [])].filter(Boolean);
+            const mbAliases = [...new Set([...mbSearch, ...(item.mb?.aliases || [])])]
+                .filter(alias => !known.has(normalizeArtistName(alias)) && (mbSearch.includes(alias) || script(alias) !== script(item.name))).slice(0, 2);
             for (const alias of [...item.aliases, ...mbAliases]) {
                 for (const extra of await neteaseCandidates(alias).catch(() => [])) if (!candidates.some(candidate => candidate.id === extra.id)) candidates.push({ ...extra });
             }
@@ -9920,6 +10172,9 @@
             item.bandcampVia = '';
             item.bandcampRoot = '';
             item.bandcampAlternatives = [];
+            item.fullNameVia = '';
+            item.discogsNameOnly = false;
+            item.tieId = 0;
             // A common name has many same-name pages and NetEase lists them in no
             // useful order (new, nearly empty pages often come first): compare
             // the albums of every same-name page, a couple of near names
@@ -9945,6 +10200,7 @@
                 item.discogsId = discogsId;
                 works = await discogsWorks(discogsId, { more: false }).catch(() => []);
                 if (works.length) { item.worksSource = 'Discogs'; loadAlbums(wanted); }
+                if (works.length && item.discogsNameOnly && !item.identityVia) item.worksUnconfirmed = 'name';
             }
             if (!works.length && item.discogsAmbiguous) item.note = `Discogs 上有 ${item.discogsAmbiguous} 位同名的“${item.name}”，标题和厂牌都没能对上其中哪一位，所以没用 Discogs 的作品对照。`;
             if (!works.length && item.discogsFailed) item.note = `Discogs 上有好几位同名的“${item.name}”，作品没读出来，分不出是哪位。可以稍后重新核对。`;
@@ -9979,14 +10235,29 @@
                 if (extra?.works.length) {
                     works = extra.works;
                     item.worksSource = extra.source;
-                    if (extra.unconfirmed) item.worksUnconfirmed = true;
+                    if (extra.unconfirmed) item.worksUnconfirmed = extra.unconfirmed === 'page' ? 'page' : true;
+                }
+            }
+            if (isCancelled()) return;
+            // Nothing under the short credit, and the NetEase search found
+            // exactly one page under its full form: read the works under the
+            // full name. They count like any works: two albums on that page
+            // make it "高", with the usual same-name guards.
+            if (!works.length && !isCancelled()) {
+                const full = uniqueFullFormCandidate(item);
+                const found = full ? await fullNameWorks(item, full.name, isCancelled).catch(() => null) : null;
+                if (found?.works.length) {
+                    works = found.works;
+                    item.worksSource = found.source;
+                    item.fullNameVia = full.name;
+                    if (found.discogsId) item.discogsId = found.discogsId;
+                    // Found by the full name alone: it must touch this album too.
+                    const albumKeys = new Set(titleKeys(discogsAlbumContext().album));
+                    if (state.discogs.strictNames && (found.source === 'Discogs' ? item.discogsNameOnly : !works.some(work => titleKeys(work.title).some(key => albumKeys.has(key))))) item.worksUnconfirmed = 'name';
                 }
             }
             if (isCancelled()) return;
             if (works.length) loadAlbums(wanted);
-            if (item.mb && (item.identityVia || item.bandcampVia || item.worksSource === 'MusicBrainz')) {
-                item.note = [item.note, `MusicBrainz 上这张专辑的署名链到了${[item.identityVia ? ' Discogs' : '', item.bandcampVia ? ' Bandcamp' : ''].filter(Boolean).join('、') || '这位艺人'}页面，确认是同一位。`].filter(Boolean).join(' ');
-            }
             const currentAlbum = new Set(titleKeys(discogsAlbumContext().album));
             const toCheck = (works.length ? wanted : searchOrder.slice(0, 4).map(entry => entry.id))
                 .map(id => item.candidates.find(candidate => candidate.id === id)).filter(Boolean);
@@ -10058,6 +10329,9 @@
                         if (isCancelled()) return;
                         const songs = await neteaseSongs(candidate.id).catch(() => []);
                         candidate.songCount = songs.length;
+                        // A few appearance titles are no full check: "nothing in
+                        // common" (and the drop to 低) waits for the track comparison,
+                        // which reads the works' whole track lists.
                         addTrackEvidence(candidate, songs, key => trackNames.find(entry => (entry.prefix ? key.startsWith(entry.key) : key === entry.key))?.key || '');
                     }
                     scoreArtistCandidates(item);
@@ -10076,6 +10350,7 @@
             }
             item.workCount = works.length;
             item.tie = '';
+            item.tieId = 0;
             const bandcampPages = item.worksUnconfirmed && item.worksSource.includes('Bandcamp') ? [{ root: item.bandcampRoot, works: item.worksSource === 'Bandcamp' ? works : works.filter(work => work.source === 'Bandcamp') }] : [];
             if (bandcampPages.length && item.bandcampAlternatives.length && !isCancelled()) {
                 // Several same-name Bandcamp pages and none has this album: compare
@@ -10096,13 +10371,19 @@
             }
             if (bandcampPages.length && toCheck.some(candidate => candidate.albumOverlap?.length >= 2)) {
                 // Which of the matching NetEase pages also has a tie to this album
-                // (same label/circle, or one of this album's other artists)?
-                const tied = toCheck.filter(candidate => candidate.albumOverlap?.length >= 2)
-                    .map(candidate => ({ candidate, tie: albumTieOnNetease(item, albumsOf.get(candidate.id)) })).filter(entry => entry.tie);
+                // (same label/circle, one of this album's other artists, or this
+                // album's own track already on that page)?
+                const tied = [];
+                for (const candidate of toCheck.filter(candidate => candidate.albumOverlap?.length >= 2)) {
+                    if (isCancelled()) break;
+                    const tie = albumTieOnNetease(item, albumsOf.get(candidate.id)) || await albumTrackTie(item, candidate);
+                    if (tie) tied.push({ candidate, tie });
+                }
                 const host = root => root ? root.replace(/^https:\/\//, '') : '';
                 if (tied.length === 1) {
                     const [{ candidate, tie }] = tied;
                     item.tie = tie;
+                    item.tieId = candidate.id;
                     // Matches that came from another (namesake's) Bandcamp page are
                     // shown but no longer count against the confirmed one.
                     for (const other of toCheck) {
@@ -10110,11 +10391,33 @@
                         other.namesakeOverlap = other.albumOverlap;
                         other.albumOverlap = [];
                     }
-                    item.note = [item.note, `Bandcamp 上有 ${item.worksUnconfirmed} 个同名艺人页。${host(candidate.via || item.bandcampRoot)} 的作品对上了网易云 ${candidate.id}，而且${tie}，所以认定是同一位。`].filter(Boolean).join(' ');
+                    item.note = [item.note, `Bandcamp 上${item.worksUnconfirmed > 1 ? `有 ${item.worksUnconfirmed} 个同名艺人页` : '只找到一个同名艺人页，作品里没有这张专辑'}。${host(candidate.via || item.bandcampRoot)} 的作品对上了网易云 ${candidate.id}，而且${tie}，所以认定是同一位。`].filter(Boolean).join(' ');
                     item.worksUnconfirmed = 0;
                     scoreArtistCandidates(item);
                 } else {
-                    item.note = [item.note, `Bandcamp 有 ${item.worksUnconfirmed} 个同名艺人页，作品里都没有这张专辑${bandcampPages.length > 1 ? `（比了 ${bandcampPages.length} 个，候选旁注明了对上的页面）` : ''}。${tied.length > 1 ? '好几个网易云页面都和这张专辑有关联' : '网易云页面上也没有同厂牌、同艺人的作品'}，没法确认，请自己选。`].filter(Boolean).join(' ');
+                    item.note = [item.note, `Bandcamp ${item.worksUnconfirmed > 1 ? `有 ${item.worksUnconfirmed} 个同名艺人页，作品里都没有这张专辑` : '上只找到一个同名艺人页，作品里没有这张专辑'}${bandcampPages.length > 1 ? `（比了 ${bandcampPages.length} 个，候选旁注明了对上的页面）` : ''}。${tied.length > 1 ? '好几个网易云页面都和这张专辑有关联' : '网易云页面上也没有同厂牌、同艺人的作品'}，没法确认，请自己选。`].filter(Boolean).join(' ');
+                }
+            }
+            if (item.worksUnconfirmed === 'page' || item.worksUnconfirmed === 'name') {
+                scoreArtistCandidates(item);
+                const top = item.candidates[0];
+                // Same label or another artist of this album needs two matching
+                // works; this album's own track already on that page needs one.
+                const tie = (top?.albumOverlap?.length >= 2 ? albumTieOnNetease(item, albumsOf.get(top.id)) : '')
+                    || (top?.albumOverlap?.length && !isCancelled() ? await albumTrackTie(item, top) : '');
+                const kind = item.worksUnconfirmed;
+                const who = item.fullNameVia ? `按全名查到的 ${item.worksSource}“${item.fullNameVia}”` : `${item.worksSource} 上唯一同名的“${item.name}”`;
+                if (tie) {
+                    item.tie = tie;
+                    item.tieId = top.id;
+                    item.worksUnconfirmed = 0;
+                    item.note = [item.note, kind === 'page'
+                        ? `作品来自 ${item.worksSource} 上的同名艺人页，网易云 ${top.id} 上的作品对得上，而且${tie}，所以认定是同一位。`
+                        : `${who}作品里没有这张专辑，但网易云 ${top.id} 上的作品对得上，而且${tie}，所以认定是同一位。`].filter(Boolean).join(' ');
+                } else if (top?.albumOverlap?.length >= 2) {
+                    item.note = [item.note, kind === 'page'
+                        ? `作品来自 ${item.worksSource} 上的同名艺人页。那一页有这张专辑，但流媒体常把同名的人放在同一页，页上其他作品不能证明是同一位，请自己核对。`
+                        : `${who}和网易云 ${top.id} 对得上（${top.albumOverlap.length} 张），但他的作品里没有这张专辑，也没有同厂牌的，没法确认就是本专辑署名的这位，请自己核对。`].filter(Boolean).join(' ');
                 }
             }
             scoreArtistCandidates(item);
@@ -10148,7 +10451,7 @@
         // Those whose best candidate already has some evidence first (one more
         // proof makes them certain); at most six, to spare the quotas.
         const lead = item => (item.candidates?.[0]?.albumOverlap?.length || 0) + (item.candidates?.[0]?.trackOverlap?.length || 0);
-        const toCompare = state.discogs.autoCompareTracks === false ? [] : targets.filter(item => item.status === 'done' && item.confidence === 'medium' && (item.discogsId || item.mb?.mbid) && !item.trackCompared && !item.newName && item.candidates?.length)
+        const toCompare = state.discogs.autoCompareTracks === false ? [] : autoCompareTargets(targets)
             .sort((a, b) => lead(b) - lead(a)).slice(0, 6);
         for (let index = 0; index < toCompare.length; index++) {
             if (token !== state.artistCheck.runId) return;
@@ -10219,6 +10522,27 @@
     // Slower evidence: compare track titles of the artist's Discogs releases
     // with each candidate's NetEase songs. auto: run after the check for a
     // "medium" artist (fewer releases and candidates, to spare the quota).
+    // Who gets the automatic track comparison after a check: "中", and a "低"
+    // whose best candidate is the full form of a short credit (a missing
+    // middle name): one more proof may settle it either way. Both need a
+    // source identity (a Discogs page or a MusicBrainz credit) to compare with.
+    function autoCompareTargets(items) {
+        return items.filter(item => item.status === 'done' && (item.confidence === 'medium' || (item.confidence === 'low' && item.candidates?.[0]?.nameMatch === 'short'))
+            && (item.discogsId || item.mb?.mbid) && !item.trackCompared && !item.newName && item.candidates?.length);
+    }
+
+    // Track titles from this album say nothing about a NetEase page: the album
+    // is being uploaded now. "No song in common" counts only when there were
+    // other titles to look for.
+    function currentAlbumTrackKeys() {
+        try { return new Set(discogsAlbumContext().tracks.map(track => distinctiveTrackKey(track.title)).filter(Boolean)); } catch (error) { return new Set(); }
+    }
+
+    function referenceTitleCount(keys, cutNames = []) {
+        const own = currentAlbumTrackKeys();
+        return [...keys].filter(key => key && !own.has(key)).length + cutNames.filter(entry => !own.has(entry.key)).length;
+    }
+
     async function compareArtistTracks(key, { auto = false, isCancelled = () => false } = {}) {
         const item = state.artistCheck.items.find(entry => entry.key === key);
         if (!item?.candidates?.length) return;
@@ -10266,6 +10590,7 @@
                 done++;
                 item.trackProgress = { done, total };
                 candidate.songCount = songs.length;
+                if (songs.length && !songs.partial && !songs.sampled && referenceTitleCount(titles.keys(), cutNames)) candidate.trackEvidenceChecked = true;
                 addTrackEvidence(candidate, songs, key => (titles.has(key) ? key : cutNames.find(entry => key.startsWith(entry.key))?.key || ''));
                 renderArtistCheck();
             }
@@ -10282,6 +10607,7 @@
         const item = state.artistCheck.items.find(entry => entry.key === key);
         if (!item) return;
         item.autoChosen = false;
+        item.manualChosen = item.chosenId !== Number(id);
         if (item.chosenId === Number(id)) { item.chosenId = null; item.chosenName = ''; }
         else {
             item.newName = '';
@@ -10349,6 +10675,7 @@
     // as the automatic track artist fill), so VA albums need no edit dialogs.
     function applyArtistsToTracks(components = getJaComponents()) {
         const ctx = discogsAlbumContext(components);
+        if (state.artistCheck.basisKey && state.artistCheck.basisKey !== artistBasisKey(ctx)) collectArtistItems(components);
         // A track with two artists gets two separate artist entries. If one of
         // them is still undecided the track is left alone, not half-filled.
         // A track without its own artist credit (most single-artist releases on
@@ -10362,14 +10689,14 @@
         if (state.artistCheck.basis === 'discogs' && !release) return showToast('列出艺人时用的资料版本不在了，请在“艺人”里点“重新列出”', 'error', 5000);
         const map = remoteTracks ? alignReleaseTracks(remoteTracks, ctx.tracks) : null;
         const releaseIndexOf = new Map();
-        if (map) map.pairs.forEach((localIndex, index) => { if (localIndex >= 0) releaseIndexOf.set(localIndex, index); });
+        if (map) map.pairs.forEach((localIndex, index) => { if (localIndex >= 0 && !map.weak.has(index)) releaseIndexOf.set(localIndex, index); });
         const albumItems = state.artistCheck.items.filter(item => item.roles.has('album'));
         const pending = [];
         const unpaired = [];
         const perTrack = ctx.tracks.map((track, localIndex) => {
             const index = map ? releaseIndexOf.get(localIndex) : localIndex;
             if (index === undefined) { unpaired.push(localIndex); return null; }
-            let onTrack = state.artistCheck.items.filter(item => item.tracks.includes(index));
+            let onTrack = state.artistCheck.items.filter(item => map ? item.tracks.includes(index) : item.fileKeys?.has(track.key));
             const ownCredit = remoteTracks ? (remoteTracks[index]?.artistRefs?.length || 0) > 0 : onTrack.length > 0;
             if (!ownCredit) onTrack = [...new Set([...albumItems, ...onTrack])];
             const artists = onTrack.map(chosenArtist);
@@ -10538,7 +10865,7 @@
     }
 
     function pendingUpdate(saved = readUpdateState()) {
-        if (!updateCheckEnabled() || !saved.latest || compareVersions(saved.latest, UA_VERSION) <= 0) return null;
+        if ((!updateCheckEnabled() && state.manualUpdateVersion !== saved.latest) || !saved.latest || compareVersions(saved.latest, UA_VERSION) <= 0) return null;
         if (saved.dismissed && compareVersions(saved.dismissed, saved.latest) >= 0) return null;
         return { version: saved.latest, url: saved.url || `https://github.com/${FEEDBACK_REPO}/releases/latest` };
     }
@@ -10559,6 +10886,7 @@
 
     function dismissUpdate() {
         const saved = readUpdateState();
+        state.manualUpdateVersion = '';
         if (saved.latest) writeUpdateState({ dismissed: saved.latest });
         renderUpdateNotice();
     }
@@ -10570,10 +10898,13 @@
             const latest = saved?.latest;
             if (latest && compareVersions(latest, UA_VERSION) > 0) {
                 // Asked for by hand: show it again even if it was dismissed.
+                state.manualUpdateVersion = latest;
                 writeUpdateState({ dismissed: '' });
                 renderUpdateNotice();
                 showToast(`有新版本 ${latest}，面板顶部可以更新`, 'success', 5000);
             } else {
+                state.manualUpdateVersion = '';
+                renderUpdateNotice();
                 showToast(`已经是最新版本（${UA_VERSION}）`, 'success');
             }
         } catch (error) {
@@ -10674,22 +11005,35 @@
         const roles = [item.roles.has('album') ? '专辑艺人' : '', artistTracksLabel(item)].filter(Boolean).join(' · ');
         const chosen = chosenArtist(item);
         // Like the "无匹配结果，点击直接添加" row in NetEase's own artist search.
-        const canAdd = item.newName || (item.status === 'done' && (!item.candidates?.length || ['low', 'none'].includes(item.confidence)));
+        const canAdd = item.newName || (item.status === 'done' && (!item.candidates?.length || ['medium', 'low', 'none'].includes(item.confidence)));
         const addRow = canAdd ? `
             <button class="ua-ac-new" type="button" data-action="artist-new" data-key="${escapeArtistHtml(item.key)}" data-on="${Boolean(item.newName)}" title="网易云上没有这位艺人时，按名字新建（审核时创建）。下方搜索框里有字时用框里的名字。">${item.newName
                 ? `将直接添加为新艺人“${escapeArtistHtml(item.newName)}” · <u>取消</u>`
+                : item.confidence === 'medium' && item.candidates?.length ? `都不是？<u>直接添加“${escapeArtistHtml(item.name)}”</u>`
                 : `网易云上没有这位艺人？<u>直接添加“${escapeArtistHtml(item.name)}”</u>`}</button>` : '';
         const lowHint = !item.newName && ['low', 'none'].includes(item.confidence) ? `
             <div class="ua-ac-hint" title="查过：${escapeArtistHtml(artistWorkSourcesText())}">资料来源里证据不够，可以到这些网站查：<br>${externalSearchLinks(item.name)}</div>` : '';
+        // "中" asks for your check: the same sites, without the warning.
+        const mediumHint = !item.newName && item.status === 'done' && item.confidence === 'medium' ? `
+            <div class="ua-ac-links">自己核对：${externalSearchLinks(item.name)}</div>` : '';
+        // Where the works compared with come from, when a credit led there.
+        const viaParts = [item.identityVia ? 'Discogs' : '', item.bandcampVia ? 'Bandcamp' : ''].filter(Boolean);
+        const worksVia = item.fullNameVia ? ` · 署名是简写，按网易云候选的全名“${escapeArtistHtml(item.fullNameVia)}”查到`
+            : item.mb && viaParts.length ? ` · ${viaParts.join('、')} 页面按本专辑在 MusicBrainz 的署名找到`
+            : item.mb && item.worksSource === 'MusicBrainz' ? ' · 按本专辑在 MusicBrainz 的署名找到' : '';
         const candidates = (item.candidates || []).map(candidate => {
             const isChosen = item.chosenId === candidate.id;
             const names = [candidate.trans, ...(candidate.alias || [])].filter(Boolean).slice(0, 3).join(' / ');
+            const compared = (item.workCount || 0) > 0;
+            const nothing = compared && candidate.albumCount > 0 && !candidate.albumOverlap?.length && !candidate.trackOverlap?.length && !candidate.albumOverlapWeak?.length;
             const evidence = [
-                candidate.albumOverlap?.length ? `专辑重合 ${candidate.albumOverlap.length}：${candidate.albumOverlap.slice(0, 4).join('、')}` : candidate.albumCount === 0 ? '网易云上没有专辑' : candidate.albumCount !== undefined ? `专辑无重合（网易云 ${candidate.albumCount} 张）` : '',
+                candidate.albumOverlap?.length ? `专辑重合 ${candidate.albumOverlap.length}：${candidate.albumOverlap.slice(0, 4).join('、')}`
+                    : nothing ? `页面上找不到这位艺人的作品：${item.worksSource} 的 ${item.workCount} 张作品${candidate.trackEvidenceChecked ? `、页面上的 ${candidate.songCount} 首歌` : ''}都对不上`
+                    : candidate.albumCount === 0 ? '网易云上没有专辑' : candidate.albumCount !== undefined ? (compared ? `专辑无重合（网易云 ${candidate.albumCount} 张）` : `网易云 ${candidate.albumCount} 张专辑（没有可比的作品）`) : '',
                 candidate.via && item.bandcampAlternatives?.length ? `（作品来自 Bandcamp：${candidate.via.replace(/^https:\/\//, '')}）` : '',
                 candidate.namesakeOverlap?.length ? `另一个同名 Bandcamp 页面的作品对上了 ${candidate.namesakeOverlap.length} 张（${candidate.namesakeOverlap.slice(0, 2).join('、')}），应该是同名的另一位` : '',
                 candidate.albumYearGap?.length ? `其中 ${candidate.albumYearGap.length} 张两边年份差得远（可能是再版，也可能只是同名）：${candidate.albumYearGap.slice(0, 3).join('、')}` : '',
-                candidate.trackOverlap?.length ? `曲目重合 ${candidate.trackOverlap.length}：${candidate.trackOverlap.slice(0, 4).join('、')}` : candidate.songCount !== undefined ? `曲目无重合（网易云 ${candidate.songCount} 首）` : '',
+                candidate.trackOverlap?.length ? `曲目重合 ${candidate.trackOverlap.length}：${candidate.trackOverlap.slice(0, 4).join('、')}` : !nothing && candidate.trackEvidenceChecked ? `曲目无重合（网易云 ${candidate.songCount} 首）` : '',
                 candidate.hasCurrentAlbum ? '网易云上已有同名专辑' : ''
             ].filter(Boolean);
             return `
@@ -10697,7 +11041,7 @@
                     ${candidate.avatar ? `<img src="${escapeArtistHtml(candidate.avatar)}?param=60y60" alt="" referrerpolicy="no-referrer" loading="lazy">` : '<span class="ua-thumb-empty">?</span>'}
                     <div class="ua-candidate-main">
                         <a class="ua-candidate-title" href="https://music.163.com/#/artist?id=${candidate.id}" target="_blank" rel="noopener noreferrer">${escapeArtistHtml(candidate.name)} ↗</a>
-                        <span class="ua-candidate-meta">ID ${candidate.id}${names ? ` · ${escapeArtistHtml(names)}` : ''}${candidate.nameMatch === 'exact' ? ' · 名称一致' : candidate.nameMatch === 'alias' ? ' · 别名/译名一致' : ''}</span>
+                        <span class="ua-candidate-meta">ID ${candidate.id}${names ? ` · ${escapeArtistHtml(names)}` : ''}${candidate.nameMatch === 'exact' ? ' · 名称一致' : item.fullNameVia && normalizeArtistName(candidate.name) === normalizeArtistName(item.fullNameVia) ? ' · 署名省略了中间名（按全名查到作品）' : candidate.nameMatch === 'alias' ? ' · 别名/译名一致' : candidate.nameMatch === 'short' ? ' · 署名可能省略中间名' : ''}</span>
                         ${evidence.map(text => `<span class="ua-ac-evidence" data-tone="${/^(?:专辑重合|曲目重合|网易云上已有同名专辑)/.test(text) ? 'good' : 'neutral'}">${escapeArtistHtml(text)}</span>`).join('')}
                     </div>
                     <button class="ua-mini" type="button" data-action="artist-choose" data-key="${escapeArtistHtml(item.key)}" data-id="${candidate.id}"${isChosen ? ' data-confirm="true"' : ''}>${isChosen ? '已选' : '选择'}</button>
@@ -10713,13 +11057,13 @@
                 </button>
                 ${open ? `
                 <div class="ua-ac-body">
-                    <div class="ua-muted ua-ac-roles">${escapeArtistHtml(roles)}${item.newName ? '' : chosen ? ` · 已选 ${escapeArtistHtml(chosen.artistName)}（ID ${chosen.artistId}）` : ''}${item.worksSource ? ` · 作品来自 ${item.worksSource}（${item.workCount} 张）` : item.status === 'done' ? ` · <span title="查过：${escapeArtistHtml(artistWorkSourcesText())}">没找到作品</span>` : ''}</div>
+                    <div class="ua-muted ua-ac-roles">${escapeArtistHtml(roles)}${item.newName ? '' : chosen ? ` · 已选 ${escapeArtistHtml(chosen.artistName)}（ID ${chosen.artistId}）` : ''}${item.worksSource ? ` · 作品来自 ${item.worksSource}（${item.workCount} 张）${worksVia}` : item.status === 'done' ? ` · <span title="查过：${escapeArtistHtml(artistWorkSourcesText())}">没找到作品</span>` : ''}</div>
                     ${item.note ? `<div class="ua-ac-hint">${escapeArtistHtml(item.note)}</div>` : ''}
                     ${libraryNote(item) ? `<div class="ua-ac-hint">${escapeArtistHtml(libraryNote(item))}</div>` : ''}
                     ${item.duplicatePages ? '<div class="ua-ac-hint">好几个同名网易云页面都有这位艺人的作品，可能是重复页，请自己选。</div>' : ''}
                     ${item.candidates ? (candidates || '<div class="ua-empty">网易云上没有找到候选艺人</div>') : (item.library?.tier === 'id' && item.chosenId === item.library.id ? '' : '<div class="ua-muted">开始核对后显示候选</div>')}
                     ${addRow}
-                    ${lowHint}
+                    ${lowHint}${mediumHint}
                     ${artistFeedbackMarkup(item)}
                     ${progress}
                     <div class="ua-flex ua-ac-tools">
@@ -11511,6 +11855,7 @@
             ${P} .ua-ac-new:hover{background:var(--ua-hover)}
             ${P} .ua-ac-new u{color:var(--ua-select);text-decoration:none}
             ${P} .ua-ac-new[data-on="true"]{border-style:solid;border-color:var(--ua-ok);color:var(--ua-ok)}
+            ${P} .ua-ac-links{margin:4px 0 8px;color:var(--ua-sub);font-size:12px}
             ${P} .ua-ac-hint{margin:6px 0 8px;padding:8px 10px;border-radius:6px;background:var(--ua-warn-soft);color:var(--ua-warn);font-size:12px}
             ${P} .ua-ac-link{display:block;margin:2px 0 6px;padding:0;border:0;background:none;color:var(--ua-sub);font:inherit;font-size:12px;text-decoration:underline;cursor:pointer}
             ${P} .ua-ac-link:hover{color:var(--ua-select)}
@@ -11874,6 +12219,8 @@
                     <div class="ua-group-title">艺人核对</div>
                     <label class="ua-switch"><input type="checkbox" data-discogs-setting="autoCompareTracks"><span>核对后自动比对曲目</span></label>
                     <div class="ua-hint">只比可信度为“中”、并且有 Discogs 页面或 MusicBrainz 记录的艺人，每张专辑最多 6 位。这样能多绑定一些艺人，每位多花几秒。关掉后，可以在艺人卡片上手动点“比对曲目”。</div>
+                    <label class="ua-switch"><input type="checkbox" data-discogs-setting="strictNames"><span>只凭同名找到的资料不给高可信</span></label>
+                    <div class="ua-hint">默认关闭。打开后，Discogs 上唯一同名的艺人、Bandcamp 上唯一同名的页面、流媒体上的同名艺人页，要能和这张专辑联系起来（作品里有这张专辑或同厂牌的；或网易云页面上有同厂牌、有这张专辑其他艺人的作品，或已有这张专辑的曲目），才给“高”，否则最多给“中”，留给你确认。更不容易绑错同名的人，但合辑里要手动确认的艺人会多不少。</div>
                     <div class="ua-group-title">Discogs token</div>
                     <div class="ua-field" style="margin-top:8px">
                         <label>个人 token（Discogs 从 2026 年 12 月 1 日起要求登录才能查，不填就不查 Discogs）</label>
@@ -12903,13 +13250,13 @@
                 for (const item of items) item.labBefore = item.confidence;
                 if (autoCompare) {
                     const lead = item => (item.candidates?.[0]?.albumOverlap?.length || 0) + (item.candidates?.[0]?.trackOverlap?.length || 0);
-                    const toCompare = items.filter(item => item.status === 'done' && item.confidence === 'medium' && (item.discogsId || item.mb?.mbid) && !item.trackCompared && item.candidates?.length).sort((a, b) => lead(b) - lead(a)).slice(0, 6);
+                    const toCompare = autoCompareTargets(items).sort((a, b) => lead(b) - lead(a)).slice(0, 6);
                     for (const item of toCompare) await compareArtistTracks(item.key, { auto: true });
                 }
                 return { ms: Date.now() - started, basis: state.artistCheck.basis, items: items.map(item => ({
                     name: item.name, confidence: item.confidence, chosenId: item.chosenId, status: item.status, note: item.note || '',
                     discogsId: item.discogsId || null, worksSource: item.worksSource || '', workCount: item.workCount || 0,
-                    discogsAmbiguous: item.discogsAmbiguous || 0, bandcampAmbiguous: item.bandcampAmbiguous || 0, tie: item.tie || '', mb: item.mb ? { discogs: item.mb.discogs, bandcamp: item.mb.bandcamp } : null, via: [item.identityVia, item.bandcampVia].filter(Boolean).join('+'), unconfirmed: item.worksUnconfirmed || 0,
+                    discogsAmbiguous: item.discogsAmbiguous || 0, bandcampAmbiguous: item.bandcampAmbiguous || 0, tie: item.tie || '', mb: item.mb ? { discogs: item.mb.discogs, bandcamp: item.mb.bandcamp } : null, via: [item.identityVia, item.bandcampVia].filter(Boolean).join('+'), unconfirmed: item.worksUnconfirmed || 0, fullNameVia: item.fullNameVia || '',
                     candidates: (item.candidates || []).slice(0, 4).map(c => ({ id: c.id, name: c.name, match: c.nameMatch, score: c.score, albums: c.albumCount ?? null, overlap: c.albumOverlap || [], weak: c.albumOverlapWeak || [], gap: c.albumYearGap || [], via: c.via || '', namesake: (c.namesakeOverlap || []).length, tracks: (c.trackOverlap || []).slice(0, 5) })), compared: Boolean(item.trackCompared), before: item.labBefore || ''
                 })) };
             } finally {

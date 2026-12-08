@@ -39,11 +39,11 @@ export async function run312(api, context) {
     {
         const one = fileFor('01.flac', 'Album/CD1/01.flac', 100);
         const two = fileFor('01.flac', 'Album/CD2/01.flac', 100);
-        api.rememberTags(one, { title: 'Local 1', artists: ['First'], trackNo: 1, discNo: 1, parser: 'flac' });
-        api.rememberTags(two, { title: 'Local 2', artists: ['Second'], trackNo: 1, discNo: 2, parser: 'flac' });
+        api.rememberTags(one, { title: 'Local 1', artists: ['First'], duration: 200, trackNo: 1, discNo: 1, parser: 'flac' });
+        api.rememberTags(two, { title: 'Local 2', artists: ['Second'], duration: 240, trackNo: 1, discNo: 2, parser: 'flac' });
         const rows = [one, two].map((file, index) => ({ songName: `Local ${index + 1}`, artistRepVos: [], uploadTask: { file, status: 'success' } }));
         const component = table(rows);
-        release(api, 'bug01', [{ position: '1-1', title: 'Remote 1', artists: [{ name: 'First', id: 1 }] }, { position: '2-1', title: 'Remote 2', artists: [{ name: 'Second', id: 2 }] }]);
+        release(api, 'bug01', [{ position: '1-1', title: 'Remote 1', duration: '3:20', artists: [{ name: 'First', id: 1 }] }, { position: '2-1', title: 'Remote 2', duration: '4:00', artists: [{ name: 'Second', id: 2 }] }]);
         api.adoptReleaseTitles('all', [component]);
         eq(component.memoizedProps.dataSource.map(row => row.songName), ['Remote 1', 'Remote 2'], 'BUG-01: same file name, different files');
         api.state.artistCheck.basis = 'discogs';
@@ -175,11 +175,11 @@ export async function run312(api, context) {
         api.state.discogs.selectedId = 'mb:x';
         let items = api.collectArtistItems();
         eq(items.map(item => [item.mbid, plain(item.tracks)]), [['11111111-1111-1111-1111-111111111111', [0]], ['22222222-2222-2222-2222-222222222222', [1]]], 'BUG-05: kept apart');
-        // One id used twice still merges, under the name key as before.
+        // One explicit source identity used twice still merges.
         api.state.artistCheck.items = [];
         api.state.discogs.releases.get('mb:x').tracklist[1].artists[0].mbid = '11111111-1111-1111-1111-111111111111';
         items = api.collectArtistItems();
-        eq(items.map(item => [item.key, plain(item.tracks)]), [['n:same name', [0, 1]]]);
+        eq(items.map(item => [item.key, plain(item.tracks)]), [['m:11111111-1111-1111-1111-111111111111', [0, 1]]]);
         // BUG-06: "Song (feat. Guest)" with Guest credited: no third item.
         api.state.artistCheck.items = [];
         api.state.labContext = { album: 'Test Album', artist: '', tracks: [{ title: 'Song (feat. Guest)' }] };
