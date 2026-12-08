@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Upload Assistant
 // @namespace    https://github.com/UnavailableEternity/ncm-upload-assistant
-// @version      3.1.3
+// @version      3.1.4
 // @description  从音频标签自动填写网易云专辑资料，并管理、匹配和绑定 Artist ID
 // @author       Eternity
 // @homepageURL  https://github.com/UnavailableEternity/ncm-upload-assistant

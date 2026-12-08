@@ -6,7 +6,7 @@
     // just gets the "＋ 上传专辑" entry in the top bar.
     const UA_SHELL = window.top === window && Boolean(document.querySelector('#g_iframe'));
 
-    const UA_VERSION = '3.1.3';
+    const UA_VERSION = '3.1.4';
 
     // Release and Dev Loader builds may both be enabled by accident. The first
     // instance in a realm owns the page; later ones only report the conflict.
@@ -8565,8 +8565,12 @@
                 if (featTracks) add('warn', '语种', `${featTracks} 首带 feat.（可能有人声），语种却是“纯音乐”`, 'language');
             }
         }
-        const existingSame = (state.neteaseExisting?.results || []).find(item => item.kind === 'same');
+        // Only a result about this album counts; one from before the album name
+        // or tracks changed is pointed out instead of quoted.
+        const existingFresh = existingFreshness();
+        const existingSame = existingFresh && existingFresh !== 'stale' ? (state.neteaseExisting.results || []).find(item => item.kind === 'same') : null;
         if (existingSame) add('warn', '网易云上可能已有这张', `《${existingSame.name}》· ${existingSame.artist}${existingSame.size ? ` · ${existingSame.size} 首` : ''}，提交前确认不是重复上传`, 'version-tab');
+        else if (existingFresh === 'stale' && state.neteaseExisting.status === 'done') add('warn', '网易云查重', '专辑名或曲目在查重之后改过，之前的结果不再适用，可以在“资料”里重新检查', 'version-tab');
         // Against the selected Discogs / Bandcamp release.
         if (release) {
             if (fields.company && company && normalizeText(fields.company) !== company) add('warn', `发行公司与 ${source} 不同`, `${source}：${fields.company}`, 'version-tab');
@@ -9511,6 +9515,23 @@
             ref.identity || {}, ref.tracks.map(track => [titleMatchKeys(track), Number(track.duration) || 0])]);
     }
 
+    // What a result is about: the album and its tracks. The identity part
+    // (selected version, label and artist pages) only decides where to search.
+    function existingContentKey(ref) {
+        return existingKey({ ...ref, identity: {} });
+    }
+
+    // 'current': checked as things are now. 'version': same album and tracks,
+    // but another version, label or album artist since; what was found still
+    // holds, a recheck searches those pages too. 'stale': the album name or the
+    // tracks changed, so the result is about something else.
+    function existingFreshness(e = state.neteaseExisting) {
+        if (!e?.key) return '';
+        const ref = existingReference();
+        if (e.key === existingKey(ref)) return 'current';
+        return e.contentKey && e.contentKey === existingContentKey(ref) ? 'version' : 'stale';
+    }
+
     // A label's (or doujin circle's) album is often filed under the label's
     // NetEase artist page instead of Various Artists (streaming deliveries land
     // on VA and get moved later). Exact-name label results help search,
@@ -9581,16 +9602,23 @@
     // the album must be filed under the page itself). A same-name page alone
     // (Room40 → a rapper's page) proves nothing.
     function circleCatalogMatches(catalog, albums, currentKeys = new Set()) {
-        const matched = new Map();
+        // One to one: editions of one release ("X", "X (Deluxe Edition)") are one
+        // release, and one NetEase album proves one release only.
+        const matched = [];
+        const usedAlbums = new Set();
+        const usedKeys = new Set();
         for (const work of catalog || []) {
             const keys = titleKeys(work.title).filter(key => !currentKeys.has(key));
-            if (!keys.length) continue;
+            if (!keys.length || keys.some(key => usedKeys.has(key))) continue;
             const artistKey = VA_NAME.test(normalizeText(work.artist || '')) ? '' : normalizeArtistName(work.artist || '');
-            const album = (albums || []).find(entry => titleKeys(entry.name).some(key => keys.includes(key))
+            const album = (albums || []).find(entry => !usedAlbums.has(entry) && titleKeys(entry.name).some(key => keys.includes(key))
                 && (artistKey ? (entry.artists || []).some(name => normalizeArtistName(name) === artistKey) : entry.main));
-            if (album && !matched.has(keys[0])) matched.set(keys[0], album.name);
+            if (!album) continue;
+            usedAlbums.add(album);
+            for (const key of [...keys, ...titleKeys(album.name)]) usedKeys.add(key);
+            matched.push(album.name);
         }
-        return [...matched.values()];
+        return matched;
     }
 
     function bandcampLabelRoot(release, labelName) {
@@ -9678,10 +9706,11 @@
         const key = existingKey(ref);
         if (!key || (!force && e.key === key && ['checking', 'done'].includes(e.status))) return e;
         const runId = ++e.runId;
-        Object.assign(e, { key, status: 'checking', results: [], namesakes: 0, steps: [], skipped: '', refCount: ref.tracks.length, error: '' });
+        const contentKey = existingContentKey(ref);
+        Object.assign(e, { key, contentKey, status: 'checking', results: [], namesakes: 0, steps: [], skipped: '', refCount: ref.tracks.length, error: '' });
         const current = () => {
             if (runId !== e.runId) return false;
-            if (key === existingKey(existingReference())) return true;
+            if (contentKey === existingContentKey(existingReference())) return true;
             if (e.status === 'checking') e.status = 'idle';
             return false;
         };
@@ -9792,16 +9821,19 @@
 
     function existingMarkup() {
         const e = state.neteaseExisting;
-        if (!e?.key || e.status === 'idle' || e.key !== existingKey(existingReference())) return '';
+        const fresh = existingFreshness(e);
+        if (!fresh || e.status === 'idle' || (fresh === 'stale' && e.status !== 'done')) return '';
         const has = kind => e.results.some(item => item.kind === kind);
-        const tone = e.status === 'checking' ? '' : e.status === 'error' ? 'warn' : has('same') ? 'bad' : has('version') || has('maybe') ? 'warn' : 'ok';
+        const tone = e.status === 'checking' ? '' : e.status === 'error' || fresh === 'stale' ? 'warn' : has('same') ? 'bad' : has('version') || has('maybe') ? 'warn' : 'ok';
         const head = e.status === 'checking' ? '<span class="ua-spinner"></span>正在查网易云上是否已有这张…'
+            : fresh === 'stale' ? '专辑名或曲目改过了，下面是改之前的查重结果，请重新检查'
             : e.status === 'error' ? `查网易云时出错：${escapeArtistHtml(e.error)}`
             : has('same') ? '网易云上很可能已经有这张专辑'
             : has('version') || has('maybe') ? '网易云上有相近的专辑，可能是不同版本'
             : '网易云上没有找到这张';
         const rows = e.results.map(item => `<a class="ua-exist" data-kind="${item.kind}" href="https://music.163.com/#/album?id=${encodeURIComponent(item.id)}" target="_blank" rel="noopener noreferrer"><b>${EXISTING_LABELS[item.kind]}</b><span class="ua-exist-name">《${escapeArtistHtml(item.name)}》</span><span class="ua-exist-meta">${escapeArtistHtml([item.artist, item.size ? `${item.size} 首` : '', item.date, item.match && e.refCount ? `曲目对上 ${item.match.best}/${e.refCount}` : '', `来自${[...item.via].join('、')}`].filter(Boolean).join(' · '))}</span></a>`).join('');
         const notes = e.status === 'done' ? [
+            fresh === 'version' ? '查完后换过资料版本或专辑艺人，结果仍然适用；重新检查会连新的厂牌、艺人页一起找' : '',
             e.namesakes ? `另有 ${e.namesakes} 张同名专辑，曲目对不上` : '',
             e.steps.length ? `查了：${e.steps.join(' → ')}` : '',
             e.skipped,
@@ -10175,6 +10207,10 @@
             item.fullNameVia = '';
             item.discogsNameOnly = false;
             item.tieId = 0;
+            // A Discogs page an earlier run found (by name, by the full name, or
+            // through MusicBrainz) is looked up again: kept as it was, a recheck
+            // would skip the name-only test. Pages from the release's own credits stay.
+            if (item.discogsIdDerived) { item.discogsId = null; item.discogsIdDerived = false; }
             // A common name has many same-name pages and NetEase lists them in no
             // useful order (new, nearly empty pages often come first): compare
             // the albums of every same-name page, a couple of near names
@@ -10193,10 +10229,11 @@
             loadAlbums(searchOrder.slice(0, 4).map(entry => entry.id));
             let works = [];
             // MusicBrainz credits this artist on this album and links one Discogs page.
-            if (!item.discogsId && item.mb?.discogs.length === 1) { item.discogsId = item.mb.discogs[0]; item.identityVia = 'MusicBrainz'; }
+            if (!item.discogsId && item.mb?.discogs.length === 1) { item.discogsId = item.mb.discogs[0]; item.identityVia = 'MusicBrainz'; item.discogsIdDerived = true; }
             // No NetEase page to compare with: the works would prove nothing.
             const discogsId = !item.candidates.length ? null : item.discogsId || await discogsArtistIdByName(item.name, item).catch(() => null);
             if (discogsId) {
+                if (!item.discogsId) item.discogsIdDerived = true;
                 item.discogsId = discogsId;
                 works = await discogsWorks(discogsId, { more: false }).catch(() => []);
                 if (works.length) { item.worksSource = 'Discogs'; loadAlbums(wanted); }
@@ -10250,7 +10287,7 @@
                     works = found.works;
                     item.worksSource = found.source;
                     item.fullNameVia = full.name;
-                    if (found.discogsId) item.discogsId = found.discogsId;
+                    if (found.discogsId) { item.discogsId = found.discogsId; item.discogsIdDerived = true; }
                     // Found by the full name alone: it must touch this album too.
                     const albumKeys = new Set(titleKeys(discogsAlbumContext().album));
                     if (state.discogs.strictNames && (found.source === 'Discogs' ? item.discogsNameOnly : !works.some(work => titleKeys(work.title).some(key => albumKeys.has(key))))) item.worksUnconfirmed = 'name';
@@ -10553,6 +10590,10 @@
             const works = discogsId ? await discogsWorks(discogsId, { more: !auto }) : [];
             const picks = [...works.filter(work => /main/i.test(work.role)), ...works.filter(work => !/main/i.test(work.role))].slice(0, auto ? 5 : 8);
             const titles = new Map();
+            // Titles from whole track lists (Discogs releases, MusicBrainz
+            // recordings). Only these make "nothing in common" a finding: the few
+            // appearance titles a Discogs list names are no check on their own.
+            const fullTitles = new Set();
             const named = item.candidates.filter(candidate => candidate.nameMatch === 'exact' || candidate.nameMatch === 'alias');
             const candidates = auto ? (named.length ? named : item.candidates).slice(0, 3) : item.candidates.slice(0, 6);
             const total = picks.length + candidates.length;
@@ -10569,6 +10610,7 @@
                     if (byArtist || track.artistRefs.some(artist => String(artist.id) === String(discogsId))) {
                         const k = distinctiveTrackKey(track.title);
                         if (k && !titles.has(k)) titles.set(k, track.title);
+                        if (k) fullTitles.add(k);
                     }
                 }
             }
@@ -10582,6 +10624,7 @@
                 for (const title of await mbArtistRecordings(item.mb.mbid).catch(() => [])) {
                     const k = distinctiveTrackKey(title);
                     if (k && !titles.has(k)) titles.set(k, title);
+                    if (k) fullTitles.add(k);
                 }
             }
             for (const candidate of candidates) {
@@ -10590,7 +10633,7 @@
                 done++;
                 item.trackProgress = { done, total };
                 candidate.songCount = songs.length;
-                if (songs.length && !songs.partial && !songs.sampled && referenceTitleCount(titles.keys(), cutNames)) candidate.trackEvidenceChecked = true;
+                if (songs.length && !songs.partial && !songs.sampled && referenceTitleCount(fullTitles)) candidate.trackEvidenceChecked = true;
                 addTrackEvidence(candidate, songs, key => (titles.has(key) ? key : cutNames.find(entry => key.startsWith(entry.key))?.key || ''));
                 renderArtistCheck();
             }
@@ -10783,10 +10826,23 @@
         return links.map(([label, url]) => `<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`).join(' · ');
     }
 
+    // Rows can be dragged after the artists were listed; the credits follow the
+    // files (see applyArtistsToTracks), so the row numbers shown do too.
+    function artistTrackIndices(item) {
+        if (item.fileKeys?.size) {
+            let tracks = [];
+            try { tracks = discogsAlbumContext().tracks; } catch (error) { /* no rows yet */ }
+            const rows = tracks.map((track, index) => (item.fileKeys.has(track.key) ? index : -1)).filter(index => index >= 0);
+            if (rows.length) return rows;
+        }
+        return [...item.tracks];
+    }
+
     function artistTracksLabel(item) {
-        if (!item.tracks.length) return '';
-        if (item.tracks.length > 1 && item.tracks.length === state.artistCheck.trackCount) return `全部 ${item.tracks.length} 首`;
-        const sorted = [...item.tracks].sort((a, b) => a - b).map(index => index + 1);
+        const indices = artistTrackIndices(item);
+        if (!indices.length) return '';
+        if (indices.length > 1 && indices.length === state.artistCheck.trackCount) return `全部 ${indices.length} 首`;
+        const sorted = indices.sort((a, b) => a - b).map(index => index + 1);
         return sorted.length > 6 ? `第 ${sorted.slice(0, 5).join('、')}… 等 ${sorted.length} 首` : `第 ${sorted.join('、')} 首`;
     }
 

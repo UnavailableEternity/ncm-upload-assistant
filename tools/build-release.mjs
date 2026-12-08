@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
 
-const VERSION = '3.1.3';
+const VERSION = '3.1.4';
 const root = path.resolve(import.meta.dirname, '..');
 const applicationPath = path.join(root, 'src', 'Upload-Assistant.application.js');
 const libraryPath = path.join(root, 'tools', 'jsmediatags-3.9.7.min.js');
