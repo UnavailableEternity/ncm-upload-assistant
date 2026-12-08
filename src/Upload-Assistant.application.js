@@ -6,7 +6,7 @@
     // just gets the "＋ 上传专辑" entry in the top bar.
     const UA_SHELL = window.top === window && Boolean(document.querySelector('#g_iframe'));
 
-    const UA_VERSION = '3.1.1';
+    const UA_VERSION = '3.1.2';
 
     // Release and Dev Loader builds may both be enabled by accident. The first
     // instance in a realm owns the page; later ones only report the conflict.
@@ -253,7 +253,8 @@
         const coverMaxSide = COVER_MAX_SIDES.includes(Number(raw?.coverMaxSide)) ? Number(raw.coverMaxSide) : 1400;
         const cropJpeg = raw?.cropJpeg !== false;
         const uploadTimeout = raw?.uploadTimeout !== false;
-        return { albumType, language, genreIds, autoFillTrackArtists, autoLocateReleaseDate, trimLeadingWhitespace, autoAppendClipboardSources, syncAlbumFields, autoTrackOrder, coverUpscale, coverPad, coverMaxSide, cropJpeg, uploadTimeout };
+        const updateCheck = raw?.updateCheck !== false;
+        return { albumType, language, genreIds, autoFillTrackArtists, autoLocateReleaseDate, trimLeadingWhitespace, autoAppendClipboardSources, syncAlbumFields, autoTrackOrder, coverUpscale, coverPad, coverMaxSide, cropJpeg, uploadTimeout, updateCheck };
     }
 
     function loadDefaults() {
@@ -864,10 +865,12 @@
             const value = bytes.subarray(pos, pos + valueSize);
             pos += valueSize;
             if ((flags & 6) === 0) {
-                const text = decoder.decode(value).replace(/\0/g, '').trim();
+                const raw = decoder.decode(value);
+                const text = raw.replace(/\0/g, '').trim();
                 if (/^Title$/i.test(key)) result.title = text;
                 else if (/^Album$/i.test(key)) result.album = text;
-                else if (/^Artist(s)?$/i.test(key)) appendArtistValues(result.artists, text);
+                // Several artists are NUL-separated: the splitter needs the NULs.
+                else if (/^Artist(s)?$/i.test(key)) appendArtistValues(result.artists, raw.replace(/^\0+|\0+$/g, ''));
                 else if (/^(Year|Date|Original Date|Release Date)$/i.test(key)) applyDateText(result, text);
                 else if (/^Track$/i.test(key)) { if (!result.trackNo) result.trackNo = parseInt(text, 10) || null; }
                 else if (/^Disc$/i.test(key)) { if (!result.discNo) result.discNo = parseInt(text, 10) || null; }
@@ -2555,6 +2558,125 @@
         try { showToast('网易云上传有一块数据卡住了，已让它自己换服务器重试', 'info', 5000); } catch (error) { /* ignore */ }
     }
 
+    // ---- NetEase's progress bars. Its upload library sets a row's number only
+    // from the offset in each chunk's reply (22 % + 78 % × offset / size), and a
+    // finished row keeps the last number it got: rows have been seen reading
+    // "上传成功" with the bar at 22 %. Not reproduced on demand (normal uploads,
+    // several at once, timed-out chunks, resumed uploads, 25 MB WAV, 24 MB FLAC
+    // were all fine), so the bar is kept honest from what we can see: the token
+    // reply names each object (file name and size are in its request) and each
+    // chunk reply says how far the object is. A row that lags behind, or a
+    // finished row under 100 %, gets the real number through its task's own
+    // "uploading" event. Display only: the upload itself stays NetEase's.
+    const uploadObjects = new Map();
+    const NOS_TOKEN_API = /\/api\/(?:backend\/)?nos\/token\/(?:whale)?alloc(?:\?|$)/;
+
+    function nosObjectKey(url) {
+        try {
+            const parsed = new URL(url, location.href);
+            // bucket/objectKey: in the path, or as a parameter on the proxy route.
+            const path = parsed.searchParams.get('objectkey') || decodeURIComponent(parsed.pathname.replace(/^\/+/, ''));
+            const parts = path.split('/');
+            return parts.length >= 2 ? parts.slice(1).join('/') : '';
+        } catch (error) { return ''; }
+    }
+
+    // A resumed upload asks for no token: its size is in the key of the record
+    // NetEase's library keeps in localStorage (nos_file_hash_v2_<md5>_<size>_<bucket>).
+    function resumedUploadObject(objectKey) {
+        try {
+            for (const key of Object.keys(localStorage)) {
+                const match = key.match(/^nos_file_hash_v2_[0-9a-f]+_(\d+)_/i);
+                if (!match) continue;
+                const record = JSON.parse(localStorage.getItem(key) || 'null');
+                if (record?.objectKey === objectKey) return { name: '', size: Number(match[1]) };
+            }
+        } catch (error) { /* ignore */ }
+        return null;
+    }
+
+    function noteUploadToken(url, text) {
+        try {
+            const params = new URL(url, location.href).searchParams;
+            const raw = JSON.parse(text || 'null');
+            const data = raw?.data || raw?.result || {};
+            if (!data.objectKey) return;
+            uploadObjects.set(String(data.objectKey), { name: params.get('filename') || '', size: Number(params.get('fileSize')) || 0, done: 0, chunks: 0, at: Date.now(), replies: [] });
+        } catch (error) { /* ignore */ }
+    }
+
+    function noteUploadChunk(url, bodySize, status, text) {
+        if (status < 200 || status >= 300) return;
+        const objectKey = nosObjectKey(url);
+        if (!objectKey) return;
+        let entry = uploadObjects.get(objectKey);
+        if (!entry) {
+            const resumed = resumedUploadObject(objectKey);
+            if (!resumed) return;
+            entry = { ...resumed, done: 0, chunks: 0, at: Date.now(), replies: [] };
+            uploadObjects.set(objectKey, entry);
+        }
+        let params;
+        try { params = new URL(url, location.href).searchParams; } catch (error) { return; }
+        const sent = (Number(params.get('offset')) || 0) + (Number(bodySize) || 0);
+        let reply;
+        try { reply = JSON.parse(text || 'null')?.offset; } catch (error) { reply = undefined; }
+        // A reply behind what was sent is the case to learn from: kept (the last few) for the log.
+        if (!(Number(reply) >= sent)) entry.replies = [...entry.replies, { sent, reply: reply === undefined ? 'missing' : reply }].slice(-5);
+        entry.done = Math.max(entry.done, Number(reply) > 0 ? Number(reply) : sent);
+        entry.chunks++;
+        if (params.get('complete') === 'true') entry.complete = true;
+        scheduleTrackProgressSync();
+    }
+
+    function scheduleTrackProgressSync() {
+        if (state.trackProgressTimer) return;
+        state.trackProgressTimer = setTimeout(() => {
+            state.trackProgressTimer = 0;
+            try { syncTrackProgress(); } catch (error) { log('Upload', 'Progress sync failed', error); }
+        }, 400);
+        // NetEase marks a row finished a moment after the last chunk's reply.
+        setTimeout(() => { try { syncTrackProgress(); } catch (error) { /* ignore */ } }, 2000);
+        setTimeout(() => { try { syncTrackProgress(); } catch (error) { /* ignore */ } }, 6000);
+    }
+
+    function uploadObjectForTask(task) {
+        const file = task?.file;
+        if (!file) return null;
+        let best = null;
+        for (const entry of uploadObjects.values()) {
+            if (entry.size !== file.size || (entry.name && entry.name !== file.name)) continue;
+            if (!best || entry.at > best.at) best = entry;
+        }
+        return best;
+    }
+
+    function syncTrackProgress(tasks = null) {
+        const list = tasks || [...new Set(getJaComponents().flatMap(component => (component?.memoizedProps?.dataSource || []).map(item => item?.uploadTask)).filter(task => task && typeof task === 'object'))];
+        let fixed = 0;
+        for (const task of list) {
+            const shown = Number(task.percent) || 0;
+            let target = 0;
+            if (task.status === 'success') target = 100;
+            else if (task.status === 'uploading') {
+                const entry = uploadObjectForTask(task);
+                if (entry?.size > 0 && entry.done > 0) target = Math.min(99, Math.floor(22 + 78 * Math.min(1, entry.done / entry.size)));
+            }
+            if (!(target > shown + 1 || (target === 100 && shown < 100))) continue;
+            if (target === 100) {
+                const entry = uploadObjectForTask(task);
+                // NetEase's own last chunk reply always brings a normal upload to 100 %
+                // before it is marked finished, so a finished row under 100 % is the case.
+                log('Upload', `"${task.file?.name || ''}" finished but its bar did not reach 100% (showed ${shown}%); set to 100%`, entry ? { size: entry.size, chunks: entry.chunks, repliesBehind: entry.replies } : 'no chunks seen');
+                noteActivity(count => `网易云有 ${count} 首传完了，进度条却停在半路，已改成 100%`, 'upload-progress');
+                fixed++;
+            }
+            task.percent = target;
+            try { task.ee?.emit?.('uploading', target); } catch (error) { /* display only */ }
+        }
+        return fixed;
+    }
+
     function installUploadTimeout() {
         if (state.uploadTimeoutInstalled || typeof XMLHttpRequest === 'undefined') return;
         state.uploadTimeoutInstalled = true;
@@ -2562,10 +2684,23 @@
         const open = proto.open;
         const send = proto.send;
         proto.open = function (method, url, ...rest) {
-            try { this.__uaUpload = String(method || '').toUpperCase() === 'POST' && isNosChunkUrl(String(url || '')); } catch (error) { this.__uaUpload = false; }
+            try {
+                const post = String(method || '').toUpperCase() === 'POST';
+                this.__uaUrl = String(url || '');
+                this.__uaUpload = post && isNosChunkUrl(this.__uaUrl);
+                this.__uaToken = post && NOS_TOKEN_API.test(this.__uaUrl);
+            } catch (error) { this.__uaUpload = false; this.__uaToken = false; }
             return open.call(this, method, url, ...rest);
         };
         proto.send = function (body) {
+            try {
+                // Progress bookkeeping (see syncTrackProgress): reads replies only.
+                if (this.__uaToken) this.addEventListener('load', () => noteUploadToken(this.__uaUrl, this.responseText));
+                if (this.__uaUpload) {
+                    const bytes = Number(body?.size || body?.byteLength || 0);
+                    this.addEventListener('load', () => { try { noteUploadChunk(this.__uaUrl, bytes, this.status, this.responseText); } catch (error) { /* ignore */ } });
+                }
+            } catch (error) { /* never get in the way of NetEase's request */ }
             try {
                 if (this.__uaUpload && state.defaults?.uploadTimeout !== false && !this.timeout) {
                     const stats = state.uploadStats ||= { chunks: 0, timeouts: 0 };
@@ -3092,15 +3227,18 @@
         });
     }
 
-    // Album context from the files currently in the track list.
-    function discogsAlbumContext() {
+    // Album context from the files currently in the track list. Each track
+    // keeps its file's key: two files may share a name ("CD1/01.flac",
+    // "CD2/01.flac"), so the key, not the name, finds a file's row again.
+    function discogsAlbumContext(components) {
         // Test harness: a fixed album context instead of the page's files.
         if (state.labContext) return state.labContext;
         // Once tracks are on the page, only their files count: files picked
         // but never added (or removed) stay out of the comparison.
-        const assigned = [...new Set(assignTagsToTracks().values())];
+        const assigned = [...new Set(assignTagsToTracks(components).values())];
         const entries = assigned.length ? assigned : [...cache.values()];
-        const tracks = entries.map(entry => ({
+        const listed = entries.map(entry => ({
+            key: entry.key,
             title: entry.tags?.title || stripExt(entry.fileName),
             duration: entry.tags?.duration || null,
             trackNo: entry.tags?.trackNo || null,
@@ -3108,7 +3246,10 @@
             fileName: entry.fileName,
             fromFileName: Boolean(entry.tags?.titleFromFileName),
             artists: entry.tags?.artists || []
-        })).sort((a, b) => (a.discNo - b.discNo) || ((a.trackNo || 999) - (b.trackNo || 999)) || a.fileName.localeCompare(b.fileName));
+        }));
+        // On the page, the rows' order is the one you see (and may have
+        // dragged into place); before any row exists the tags decide.
+        const tracks = assigned.length ? listed : tagOrderTracks(listed);
         const tags = entries.map(entry => entry.tags || {});
         const mostCommon = values => majorityTagValue(values, entries.length);
         const albumInput = getAlbumNameInput();
@@ -3141,11 +3282,94 @@
         }));
     }
 
+    // Tag order (disc, track number, file name): the order the files claim.
+    function tagOrderTracks(tracks) {
+        return [...tracks].sort((a, b) => ((Number(a.discNo) || 1) - (Number(b.discNo) || 1)) || ((a.trackNo || 999) - (b.trackNo || 999)) || String(a.fileName || '').localeCompare(String(b.fileName || '')));
+    }
+
+    function releaseTrackNumber(position) {
+        const match = String(position || '').trim().match(/^(?:(?:cd|disc|dvd)?\s*(\d{1,2})\s*[-.:]\s*)?(\d{1,3})$/i);
+        return match ? { disc: match[1] ? Number(match[1]) : null, no: Number(match[2]) } : { disc: null, no: null };
+    }
+
+    // How well a local file fits a release track. The same title counts 3, a
+    // title inside the other 1.5, a duration within 2 / 5 seconds 2 / 1, the
+    // same track number 1. A duration more than 20 seconds off rules the pair
+    // out unless the titles are the same. Below 3 there is not enough to pair.
+    function trackPairScore(remote, local) {
+        const a = normalizeForMatch(remote.title);
+        const b = normalizeForMatch(local.title);
+        const sameTitle = Boolean(a) && a === b;
+        let score = sameTitle ? 3 : 0;
+        if (!sameTitle && a && b && Math.min(a.length, b.length) >= 4 && (a.includes(b) || b.includes(a))) score += 1.5;
+        if (remote.duration && local.duration) {
+            const gap = Math.abs(remote.duration - local.duration);
+            if (gap > 20 && !sameTitle) return 0;
+            if (gap <= 2) score += 2;
+            else if (gap <= 5) score += 1;
+        }
+        const position = releaseTrackNumber(remote.position);
+        if (position.no && local.trackNo && position.no === Number(local.trackNo) && (!position.disc || !local.discNo || position.disc === Number(local.discNo))) score += 1;
+        return score;
+    }
+
+    // Pairs each release track with at most one local file, both kept in
+    // order, so a missing or extra track leaves a gap instead of shifting every
+    // track after it. A pair needs real evidence (trackPairScore); two tracks
+    // swapped on the page are paired when their titles say so and nothing
+    // else does. With nothing to compare (no titles, no durations) and the
+    // same number of tracks, tracks pair by position as before, marked weak.
+    // The comparison, "采用" and "应用到曲目" all use this one map.
+    function alignReleaseTracks(remote, local) {
+        const n = remote.length;
+        const m = local.length;
+        const PAIR = 3;
+        const score = remote.map(track => local.map(file => trackPairScore(track, file)));
+        const best = Array.from({ length: n + 1 }, () => new Array(m + 1).fill(0));
+        for (let i = 1; i <= n; i++) {
+            for (let j = 1; j <= m; j++) {
+                const pair = score[i - 1][j - 1] >= PAIR ? best[i - 1][j - 1] + score[i - 1][j - 1] : -1;
+                best[i][j] = Math.max(best[i - 1][j], best[i][j - 1], pair);
+            }
+        }
+        const pairs = new Array(n).fill(-1);
+        for (let i = n, j = m; i > 0 && j > 0;) {
+            if (score[i - 1][j - 1] >= PAIR && best[i][j] === best[i - 1][j - 1] + score[i - 1][j - 1]) { pairs[i - 1] = j - 1; i--; j--; }
+            else if (best[i - 1][j] >= best[i][j - 1]) i--;
+            else j--;
+        }
+        const used = new Set(pairs.filter(j => j >= 0));
+        for (let i = 0; i < n; i++) {
+            if (pairs[i] >= 0) continue;
+            const key = normalizeForMatch(remote[i].title);
+            if (!key) continue;
+            const hits = local.map((file, j) => j).filter(j => !used.has(j) && normalizeForMatch(local[j].title) === key);
+            const rivals = remote.filter((track, k) => k !== i && pairs[k] < 0 && normalizeForMatch(track.title) === key).length;
+            if (hits.length === 1 && !rivals) { pairs[i] = hits[0]; used.add(hits[0]); }
+        }
+        const weak = new Set();
+        if (n && n === m && pairs.every((j, i) => j === -1 || j === i)) {
+            const open = pairs.map((j, i) => i).filter(i => pairs[i] === -1);
+            const clash = open.some(i => {
+                const file = local[i];
+                const track = remote[i];
+                if (file.duration && track.duration && Math.abs(file.duration - track.duration) > 20) return true;
+                const position = releaseTrackNumber(track.position);
+                if (position.no && file.trackNo && position.no !== Number(file.trackNo)) return true;
+                const key = normalizeForMatch(file.title);
+                return Boolean(key) && remote.some((other, k) => k !== i && normalizeForMatch(other.title) === key);
+            });
+            if (!clash) for (const i of open) { pairs[i] = i; weak.add(i); }
+        }
+        const taken = new Set(pairs.filter(j => j >= 0));
+        return { pairs, weak, extra: local.map((file, j) => j).filter(j => !taken.has(j)) };
+    }
+
     function scoreDiscogsRelease(release, ctx) {
         const tracks = discogsTracks(release);
         const reasons = [];
         let score = 0;
-        const local = ctx.tracks;
+        const local = tagOrderTracks(ctx.tracks);
         const countMatch = local.length > 0 && tracks.length === local.length;
         if (countMatch) { score += 40; reasons.push('曲目数一致'); }
         else if (local.length && Math.abs(tracks.length - local.length) <= 2) score += 10;
@@ -4118,8 +4342,44 @@
     // VocaDB / TouhouDB / UtaiteDB：同一套公开接口，跨域只对白名单网站开放，
     // 也走跨域通道。都转成和 Discogs 相同的结构，复用打分、合并和填入。
     // =========================================================
+    // A 403 that is a web page from the site's CDN, not an answer from its
+    // API: Akamai's "Access Denied" (with a Reference number, as Deezer sends
+    // to some networks) or Cloudflare's block page. The site refuses this
+    // network, usually by IP or region. Unlike a rate limit, waiting does not help.
+    function edgeBlockInfo(response) {
+        if (!response || Number(response.status) !== 403) return null;
+        const raw = String(response.text || '').slice(0, 6000);
+        if (!/text\/html/i.test(response.type || '') && !/^\s*</.test(raw)) return null;
+        // Akamai writes the page with entities (&#35; &#46;).
+        const text = raw.replace(/&#(\d{1,4});/g, (match, code) => String.fromCharCode(Number(code)));
+        const reference = (text.match(/Reference\s*#\s*([0-9a-f]+(?:\.[0-9a-f]+){2,})/i) || [])[1] || '';
+        if (reference || /errors\.edgesuite\.net/i.test(text) || /<title>\s*Access Denied\s*<\/title>/i.test(text)) return { cdn: 'Akamai', reference };
+        if (/cloudflare/i.test(text)) return { cdn: 'Cloudflare', reference: (text.match(/Ray ID:\s*(?:<[^>]+>\s*)*([0-9a-f]{16})/i) || [])[1] || '' };
+        return { cdn: '', reference: '' };
+    }
+
+    // A refused network is remembered for 30 minutes (all upload pages share
+    // it): lookups started on their own skip the source without a request; one
+    // you start (search, "只重查", "全部重查") still tries, in case the network changed.
+    const SOURCE_BLOCK_MS = 30 * 60 * 1000;
+    const sourceBlockKey = slot => `upload-assistant.blocked.${slot}`;
+    function readSourceBlock(slot, now = Date.now()) {
+        try {
+            const raw = JSON.parse(localStorage.getItem(sourceBlockKey(slot)) || 'null');
+            return raw && Number(raw.until) > now ? raw : null;
+        } catch (error) { return null; }
+    }
+    function writeSourceBlock(slot, block) {
+        try {
+            if (block) localStorage.setItem(sourceBlockKey(slot), JSON.stringify(block));
+            else localStorage.removeItem(sourceBlockKey(slot));
+        } catch (error) { /* ignore */ }
+    }
+    const sourceBlockedText = label => `${label} 拒绝了当前网络的访问（多半是按 IP 或地区屏蔽，不是限流，等待没有用）。换个网络后点“只重查”，或在设置里关掉 ${label}`;
+
     async function bridgeJson(url, slot, limits, label) {
         if (!crossFetchAvailable()) throw new Error(`当前安装的脚本不能访问 ${label}，请更新 Dev Loader 或正式脚本`);
+        if (readSourceBlock(slot) && !state.discogs?.lookupManual) throw new Error(`${sourceBlockedText(label)}。30 分钟内不会自动再查`);
         await crossTabSlot(slot, limits);
         let response;
         try { response = await crossFetch(url); }
@@ -4127,7 +4387,14 @@
             const text = String(error?.message || '');
             throw new Error(/不允许扩展/.test(text) ? text : /拦截/.test(text) ? `${label} 请求被拦截，请更新 Dev Loader 或正式脚本` : /超时/.test(text) ? `连接 ${label} 超时` : `连不上 ${label}`);
         }
+        const block = edgeBlockInfo(response);
+        if (block) {
+            writeSourceBlock(slot, { until: Date.now() + SOURCE_BLOCK_MS, cdn: block.cdn, reference: block.reference });
+            log('Sources', `${label} refused this network (${block.cdn || 'HTTP 403 page'})`, block.reference || '');
+            throw new Error(sourceBlockedText(label));
+        }
         if (response.status === 429 || response.status === 403) { crossTabCooldown(slot, 60000); throw new Error(`${label} 暂时限流，请稍后再试`); }
+        if (response.status >= 200 && response.status < 300 && readSourceBlock(slot)) writeSourceBlock(slot, null);
         if (response.status === 404) throw new Error(`${label} 上找不到这个条目`);
         if (response.status < 200 || response.status >= 300) throw new Error(`${label} 返回 HTTP ${response.status}`);
         try { return JSON.parse(response.text); } catch (error) { throw new Error(`${label} 返回了无法识别的数据`); }
@@ -4544,6 +4811,8 @@
     // chip); a one-source search with its own keywords starts a new list.
     async function runDiscogsLookup({ trigger = 'files', query = '', only = '', merge = false, bandcampOnly = false } = {}) {
         if (bandcampOnly && !only) only = 'bandcamp';
+        // Started by you: a source that refused this network gets one more try.
+        state.discogs.lookupManual = trigger !== 'files';
         const ctx = discogsAlbumContext();
         const chipOnly = Boolean(only) && (merge || !query);
         // Is it on NetEase already? Runs beside the lookup (NetEase has its own quota).
@@ -5342,11 +5611,12 @@
 
     // Track comparison (selected release vs local tracks), shared by the
     // single-source detail and the merged card.
-    function trackSectionParts(release) {
+    function trackSectionParts(release, ctx = discogsAlbumContext()) {
         const tracks = discogsTracks(release);
-        const local = discogsAlbumContext().tracks;
+        const local = ctx.tracks;
+        const map = alignReleaseTracks(tracks, local);
         const rows = tracks.map((track, index) => {
-            const mine = local[index];
+            const mine = map.pairs[index] >= 0 ? local[map.pairs[index]] : null;
             const titleOk = mine && normalizeForMatch(mine.title) === normalizeForMatch(track.title);
             const diff = mine?.duration && track.duration ? Math.abs(mine.duration - track.duration) : null;
             const timeOk = diff === null ? null : diff <= 4;
@@ -5362,23 +5632,37 @@
                         <span class="ua-track-title">${escapeArtistHtml(track.title)}</span>${artists}
                         ${mine && !titleOk ? `<span class="ua-track-local">本地：${escapeArtistHtml(mine.title)}</span>` : ''}
                         ${styleDiff ? `<span class="ua-track-local ua-track-style">本地：${escapeArtistHtml(mine.title)}（大小写或标点不同）</span>` : ''}
+                        ${mine && map.weak.has(index) ? '<span class="ua-track-local">按位置对应：两边都没有能比对的曲名或时长</span>' : ''}
                         ${!mine ? '<span class="ua-track-local">本地没有对应曲目</span>' : ''}
                     </span>
                     <span class="ua-track-time" title="${mine?.duration ? `本地 ${formatSeconds(mine.duration)}` : ''}">${formatSeconds(track.duration) || '–'}${timeOk === false ? ` <b>本地 ${formatSeconds(mine.duration)}</b>` : ''}</span>
                     ${adopt}
                 </div>` };
         });
+        // Local files the release has no track for.
+        const extraRows = map.extra.map(j => ({ stateName: 'extra', titleDiff: false, html: `
+                <div class="ua-track" data-state="extra">
+                    <span class="ua-track-pos">+</span>
+                    <span class="ua-track-main">
+                        <span class="ua-track-title">${escapeArtistHtml(local[j].title)}</span>
+                        <span class="ua-track-local">本地多出的曲目，资料里没有对应</span>
+                    </span>
+                    <span class="ua-track-time">${formatSeconds(local[j].duration) || '–'}</span>
+                </div>` }));
         const okRows = rows.filter(row => row.stateName === 'ok');
-        const otherRows = rows.filter(row => row.stateName !== 'ok');
+        const otherRows = [...rows.filter(row => row.stateName !== 'ok'), ...extraRows];
         const titleDiffs = rows.filter(row => row.titleDiff).length;
+        const diffCount = rows.filter(row => row.stateName === 'diff').length;
+        const missing = rows.filter(row => row.stateName === 'missing').length;
         const summaryParts = local.length ? [
             `${tracks.length} 首中 ${okRows.length} 首吻合`,
-            otherRows.filter(row => row.stateName === 'diff').length ? `${otherRows.filter(row => row.stateName === 'diff').length} 首有差异` : '',
-            local.length > tracks.length ? `本地多 ${local.length - tracks.length} 首` : local.length < tracks.length ? `本地少 ${tracks.length - local.length} 首` : ''
+            diffCount ? `${diffCount} 首有差异` : '',
+            missing ? `本地少 ${missing} 首` : '',
+            extraRows.length ? `本地多 ${extraRows.length} 首` : ''
         ].filter(Boolean) : [];
         const trackRows = !local.length ? rows.map(row => row.html).join('')
             : otherRows.map(row => row.html).join('') + (okRows.length ? `<details class="ua-more ua-ok-fold"${otherRows.length ? '' : ' open'}><summary>${otherRows.length ? `其余 ${okRows.length} 首一致` : `全部 ${okRows.length} 首一致`}</summary>${okRows.map(row => row.html).join('')}</details>` : '');
-        const trackSummary = summaryParts.length ? `<div class="ua-track-summary" data-state="${otherRows.length || local.length !== tracks.length ? 'warn' : 'ok'}">${escapeArtistHtml(summaryParts.join(' · '))}${titleDiffs > 1 && local.length === tracks.length ? `<button class="ua-mini" type="button" data-action="adopt-title" data-index="all">全部采用资料库曲名（${titleDiffs}）</button>` : ''}</div>` : '';
+        const trackSummary = summaryParts.length ? `<div class="ua-track-summary" data-state="${otherRows.length ? 'warn' : 'ok'}">${escapeArtistHtml(summaryParts.join(' · '))}${titleDiffs > 1 ? `<button class="ua-mini" type="button" data-action="adopt-title" data-index="all">全部采用资料库曲名（${titleDiffs}）</button>` : ''}</div>` : '';
         return { trackSummary, trackRows, tracks, local };
     }
 
@@ -5472,18 +5756,19 @@
 
     // Replace local track titles with the selected release's titles. The tag
     // entry's title follows, so the upload-complete restore keeps the new one.
-    function adoptReleaseTitles(which) {
+    function adoptReleaseTitles(which, components = getJaComponents()) {
         const release = state.discogs.releases.get(state.discogs.selectedId);
         if (!release) return;
         const remote = discogsTracks(release);
-        const ctx = discogsAlbumContext();
+        const ctx = discogsAlbumContext(components);
+        const map = alignReleaseTracks(remote, ctx.tracks);
+        const paired = remote.map((track, index) => index).filter(index => map.pairs[index] >= 0);
         const indices = which === 'all'
-            ? remote.map((track, index) => index).filter(index => ctx.tracks[index] && normalizeText(ctx.tracks[index].title) !== normalizeText(remote[index].title))
-            : [Number(which)].filter(index => remote[index] && ctx.tracks[index]);
-        if (which === 'all' && remote.length !== ctx.tracks.length) return showToast('曲目数不一致，无法按顺序整体替换曲名', 'error', 4000);
-        const titleByIndex = new Map(indices.map(index => [index, remote[index].title]));
-        const indexByFile = new Map(ctx.tracks.map((track, index) => [track.fileName, index]));
-        const components = getJaComponents();
+            ? paired.filter(index => normalizeText(ctx.tracks[map.pairs[index]].title) !== normalizeText(remote[index].title))
+            : paired.filter(index => index === Number(which));
+        if (which !== 'all' && !indices.length) return showToast('这首在本地没有对应的曲目，没有改动', 'info');
+        // Rows are found by their file's key, never by position or file name.
+        const titleByKey = new Map(indices.map(index => [ctx.tracks[map.pairs[index]].key, remote[index].title]));
         const assignments = assignTagsToTracks(components);
         let updated = 0;
         for (const component of components) {
@@ -5492,9 +5777,8 @@
             let changed = false;
             const next = dataSource.map(row => {
                 const entry = assignments.get(row);
-                const index = entry ? indexByFile.get(entry.fileName) : undefined;
-                if (!titleByIndex.has(index)) return row;
-                const title = titleByIndex.get(index);
+                const title = entry ? titleByKey.get(entry.key) : undefined;
+                if (title === undefined) return row;
                 entry.tags = { ...(entry.tags || {}), title };
                 entry.titleHandled = true;
                 if (row.songName === title) return row;
@@ -6241,6 +6525,7 @@
                 <button class="ua-icon-btn" type="button" data-action="settings" title="设置、艺人库与页面自检" aria-label="设置">⚙</button>
                 <button class="ua-icon-btn" type="button" data-action="close" title="收起为悬浮按钮" aria-label="收起面板">—</button>
             </div>
+            <div data-role="update"></div>
             <div data-role="banner"></div>
             <div class="ua-album" data-role="album-card"></div>
             <div class="ua-steps" role="tablist">
@@ -7609,17 +7894,21 @@
     async function addLosslessFiles(list) {
         const audio = list.filter(file => /\.(?:flac|wav|ape|m4a|mp3|aac|ogg|opus|wma)$/i.test(file.name));
         if (!audio.length) { renderLossless('选的文件里没有音频'); return; }
+        const session = lossless.session;
+        const alive = () => Boolean(lossless.root) && lossless.session === session;
         lossless.reading = true;
         renderLossless(`正在读取 ${audio.length} 个文件…`);
         const entries = [];
         let skipped = 0;
         for (const file of audio) {
-            if (!lossless.root) return;
+            if (!alive()) return;
             if (!LOSSLESS_FILE.test(file.name)) { skipped++; continue; }
             const info = await losslessFileInfo(file);
+            if (!alive()) return;
             if (!info.lossless) { skipped++; continue; }
             let tags = null;
             try { tags = await parseTags(file); } catch (error) { tags = null; }
+            if (!alive()) return;
             const part = fileNameTitleParts(file.name);
             const tagTitle = tags && tags.parser !== 'filename' ? normalizeText(tags.title) : '';
             entries.push({
@@ -7847,7 +8136,9 @@
                 code = raw?.code ?? null;
                 message = normalizeText(raw?.message || raw?.msg);
             } catch (error) { /* not JSON */ }
-            row.updates.push({ status, code, message });
+            // Responses that arrive while we submit are ours; any other one was
+            // sent from the page itself (for example through "查看").
+            row.updates.push({ status, code, message, mine: row.status === 'submitting' });
             if (losslessAlive(row) && row.status !== 'submitting' && SONG_UPDATE_OK.includes(Number(code))) markLosslessSubmitted(row, false);
         };
         const originalFetch = win.fetch;
@@ -7855,7 +8146,11 @@
             win.fetch = function (...args) {
                 const url = String(args[0]?.url || args[0] || '');
                 const promise = originalFetch.apply(this, args);
-                if (SONG_UPDATE_API.test(url)) promise.then(response => response.clone().text().then(body => record(response.status, body)), () => record(0, ''));
+                if (SONG_UPDATE_API.test(url)) {
+                    row.updatePending = (row.updatePending || 0) + 1;
+                    const settle = () => { row.updatePending = Math.max(0, (row.updatePending || 0) - 1); };
+                    promise.then(response => response.clone().text().then(body => { settle(); record(response.status, body); }, () => { settle(); record(response.status, ''); }), () => { settle(); record(0, ''); });
+                }
                 return promise;
             };
         }
@@ -7863,9 +8158,19 @@
         if (proto) {
             const open = proto.open;
             const send = proto.send;
-            proto.open = function (method, url, ...rest) { this.__uaLosslessUrl = String(url || ''); return open.call(this, method, url, ...rest); };
+            proto.open = function (method, url, ...rest) {
+                this.__uaLosslessUrl = String(url || '');
+                this.__uaLosslessChunk = String(method || '').toUpperCase() === 'POST' && isNosChunkUrl(this.__uaLosslessUrl);
+                return open.call(this, method, url, ...rest);
+            };
             proto.send = function (...args) {
-                if (SONG_UPDATE_API.test(this.__uaLosslessUrl || '')) this.addEventListener('loadend', () => record(this.status, this.responseText));
+                // A chunk of the audio file that the server took: the upload is
+                // still moving, whatever percentage the button shows.
+                if (this.__uaLosslessChunk) this.addEventListener('load', () => { if (this.status >= 200 && this.status < 300) row.chunkAt = Date.now(); });
+                if (SONG_UPDATE_API.test(this.__uaLosslessUrl || '')) {
+                    row.updatePending = (row.updatePending || 0) + 1;
+                    this.addEventListener('loadend', () => { row.updatePending = Math.max(0, (row.updatePending || 0) - 1); record(this.status, this.responseText); });
+                }
                 return send.apply(this, args);
             };
         }
@@ -7894,10 +8199,39 @@
         await losslessWait(() => audioState(box).reason === LOSSLESS_REASON, 3000, `没能选上“${LOSSLESS_REASON}”`, row);
     }
 
+    // Polls NetEase's upload button: "37%" while uploading, "重新上传" once the
+    // file is in. Fails on a NetEase error, on "提交正确音频" after progress
+    // (the upload was dropped), when the dialog closes, and after the deadline,
+    // also when the page keeps showing a percentage that never moves on.
+    // NetEase's percentage can stay at 22 % for a whole upload that is going
+    // fine (its SDK computes chunk progress from an offset in the server's
+    // reply, which is not always there), so a chunk that lands or a new
+    // percentage moves the deadline to at least `idle` after it.
+    async function waitLosslessUpload({ read, newError, alive, before, deadline, onProgress = () => {}, activity = () => 0, idle = 90000, now = () => Date.now(), wait = sleep }) {
+        let sawProgress = false;
+        let lastText = '';
+        let changedAt = 0;
+        for (;;) {
+            await wait(400);
+            if (!alive()) throw new Error('已关闭');
+            const text = read();
+            const error = newError();
+            if (error) throw new Error(error);
+            if (/%$/.test(text)) {
+                sawProgress = true;
+                if (text !== lastText) { lastText = text; changedAt = now(); }
+                onProgress(text);
+            } else if (text === '重新上传' && (before !== '重新上传' || sawProgress)) return;
+            else if (sawProgress && text === '提交正确音频') throw new Error('上传没有成功');
+            const lastActive = Math.max(changedAt, Number(activity()) || 0);
+            if (now() > Math.max(deadline, lastActive ? lastActive + idle : 0)) throw new Error('上传超时');
+        }
+    }
+
     async function prepareLosslessRow(row) {
         const entry = lossless.files.find(item => item.key === row.fileKey);
         if (!entry || !losslessAlive(row)) return;
-        Object.assign(row, { error: '', progress: '', uncertain: false });
+        Object.assign(row, { error: '', progress: '', uncertain: false, chunkAt: 0 });
         setLosslessStatus(row, 'opening');
         try {
             await openSongFrame(row);
@@ -7919,24 +8253,15 @@
             input.files = transfer.files;
             input.dispatchEvent(new win.Event('change', { bubbles: true }));
             setLosslessStatus(row, 'uploading');
-            // NetEase's button reads "37%" while uploading and "重新上传" once the file is in.
-            const deadline = Date.now() + 120000 + entry.file.size / 1048576 * 3000;
-            let sawProgress = false;
-            for (;;) {
-                await sleep(400);
-                if (!losslessAlive(row) || !row.frame) throw new Error('已关闭');
-                const text = audioState(box).text;
-                const error = frameMessages(doc, '.ant-message-error, .ant-notification-notice-message').find(message => !errorsBefore.has(message));
-                if (error) throw new Error(error);
-                if (/%$/.test(text)) {
-                    sawProgress = true;
-                    if (row.progress !== text) { row.progress = text; renderLossless(); }
-                    continue;
-                }
-                if (text === '重新上传' && (before !== '重新上传' || sawProgress)) break;
-                if (sawProgress && text === '提交正确音频') throw new Error('上传没有成功');
-                if (Date.now() > deadline) throw new Error('上传超时');
-            }
+            await waitLosslessUpload({
+                read: () => audioState(box).text,
+                newError: () => frameMessages(doc, '.ant-message-error, .ant-notification-notice-message').find(message => !errorsBefore.has(message)),
+                alive: () => losslessAlive(row) && Boolean(row.frame),
+                before,
+                deadline: Date.now() + 120000 + entry.file.size / 1048576 * 3000,
+                activity: () => row.chunkAt || 0,
+                onProgress: text => { if (row.progress !== text) { row.progress = text; renderLossless(); } }
+            });
             const state = audioState(box);
             if (!state.wrong || state.reason !== LOSSLESS_REASON) throw new Error('“音频错误 / 音质太低”被重置了');
             row.progress = '';
@@ -7965,15 +8290,26 @@
         renderLossless();
     }
 
+    // Whether this page must not be submitted (again): a submission we did
+    // not make (through "查看"), one still on its way, one that went through,
+    // or one whose result is unknown. Only a clear refusal of our own attempt
+    // ("操作频繁") leaves the way open for the one retry.
+    function losslessResubmitBlocked(row) {
+        if (row.updatePending || row.attemptUnknown) return true;
+        return (row.updates || []).some(update => !update.mine || update.code === null || SONG_UPDATE_OK.includes(Number(update.code)));
+    }
+
     async function submitLosslessRow(row) {
+        if (!losslessAlive(row)) return;
         row.error = '';
+        row.retryable = false;
         row.uncertain = false;
         const win = row.frame?.contentWindow;
         const doc = row.frame?.contentDocument;
         const fail = (message, uncertain = false) => Object.assign(new Error(message), { uncertain });
         try {
             if (!doc || !/^\/wiki\/song\/?$/.test(win.location.pathname)) throw fail('资料页已经不在了，请重新上传');
-            if (row.updates.length) throw fail('这一页已经提交过一次（可能是在“查看”里点的），请点“查看”确认', true);
+            if (losslessResubmitBlocked(row)) throw fail('这一页已经提交过一次（可能是在“查看”里点的），请点“查看”确认', true);
             const state = audioState(doc.getElementById('audio'));
             if (!state.wrong || state.reason !== LOSSLESS_REASON || state.text !== '重新上传') throw fail('这一页不再是“音质太低 + 已上传文件”，请重新上传');
             const submit = [...doc.querySelectorAll('button')].find(button => compactText(button) === '提交审核');
@@ -7982,12 +8318,14 @@
             setLosslessStatus(row, 'submitting');
             const errorsBefore = new Set(frameMessages(doc, '.ant-message-error, .ant-notification-notice-message'));
             const invalidBefore = new Set(frameMessages(doc, '.ant-form-item-explain-error'));
+            const before = row.updates.length;
+            const attemptUpdates = () => row.updates.slice(before);
             submit.click();
             let outcome;
             try {
                 outcome = await losslessWait(() => {
                     if (frameMessages(doc, '.ant-modal-title, .ant-modal-confirm-title').some(text => /提交成功/.test(text))) return { ok: true };
-                    const update = row.updates[row.updates.length - 1];
+                    const update = attemptUpdates().at(-1);
                     if (update && SONG_UPDATE_OK.includes(Number(update.code))) return { ok: true };
                     const toast = frameMessages(doc, '.ant-message-error, .ant-notification-notice-message').find(text => !errorsBefore.has(text));
                     if (toast) return { ok: false, message: toast };
@@ -8001,7 +8339,23 @@
                 if (error.message !== 'timeout') throw error;
                 outcome = { ok: false, message: '30 秒没等到结果，不确定有没有提交成功，请点“查看”确认', uncertain: true };
             }
-            if (!outcome.ok) throw fail(outcome.message, outcome.uncertain);
+            if (!outcome.ok) {
+                // A toast can appear before its response. Wait for this
+                // attempt's in-flight request, then examine only new replies.
+                if (!outcome.uncertain && row.updatePending) await losslessWait(() => !row.updatePending, 3000, 'pending', row).catch(() => {});
+                if (!losslessAlive(row)) return;
+                const update = attemptUpdates().at(-1);
+                if (update?.mine && SONG_UPDATE_OK.includes(Number(update.code))) {
+                    markLosslessSubmitted(row);
+                    return;
+                }
+                const refused = update?.mine && update.code != null;
+                const rateLimited = /频繁/.test(update?.message || outcome.message);
+                const uncertain = Boolean(outcome.uncertain || row.updatePending || (update && !refused) || (rateLimited && !refused));
+                if (uncertain) row.attemptUnknown = true;
+                row.retryable = Boolean(!uncertain && refused && rateLimited);
+                throw fail(outcome.message, uncertain);
+            }
             markLosslessSubmitted(row);
         } catch (error) {
             if (!losslessAlive(row)) { closeSongFrame(row); return; }
@@ -8021,9 +8375,10 @@
         for (let index = 0; index < queue.length && lossless.root && lossless.session === session; index++) {
             const row = queue[index];
             if (index) await sleep(1500);
+            if (!losslessAlive(row)) break;
             await submitLosslessRow(row);
             // "操作频繁": wait half a minute, then try that song once more.
-            if (row.status === 'error' && !row.uncertain && /频繁/.test(row.error) && row.frame && losslessAlive(row)) {
+            if (row.status === 'error' && row.retryable && row.frame && losslessAlive(row)) {
                 row.error = '操作频繁，30 秒后再试一次';
                 renderLossless();
                 await sleep(30000);
@@ -8375,6 +8730,7 @@
             else if (action === 'palette') openPalette();
             else if (action === 'new-upload') { if (event.shiftKey) openPalette('artist'); else openNewUploadDialog(); }
             else if (action === 'fix-artist-id') fixArtistId(button);
+            else if (action === 'update-dismiss') dismissUpdate();
             else if (action === 'new-upload-same') { if (pageArtistId()) openUploadPage(pageArtistId()); else openPalette('artist'); }
             else if (action === 'apply-picked') applyPickedFields();
             else if (action === 'pick-folder') pickFolder();
@@ -8777,10 +9133,7 @@
         const release = selectedDiscogsRelease();
         const ctx = discogsAlbumContext();
         const items = new Map();
-        const add = (name, { discogsId = null, mbid = '', anv = '', role, track = null }) => {
-            const clean = cleanDiscogsName(name);
-            if (!clean || VA_NAME.test(clean)) return;
-            const key = discogsId ? `d:${discogsId}` : `n:${normalizeArtistName(clean)}`;
+        const add = (key, clean, { discogsId = null, mbid = '', anv = '', role, track = null }) => {
             let item = items.get(key);
             if (!item) {
                 const previous = state.artistCheck.items.find(old => old.key === key);
@@ -8795,26 +9148,70 @@
             item.roles.add(role);
             if (track !== null && !item.tracks.includes(track)) item.tracks.push(track);
         };
+        // Credits first, keys after: one name may stand for two people (two
+        // MusicBrainz ids), and a "(feat. B)" in a title may be B's own credit
+        // on that track.
+        const credits = [];
+        const credit = (name, options) => {
+            const clean = cleanDiscogsName(name);
+            if (!clean || VA_NAME.test(clean)) return;
+            credits.push({ track: null, ...options, clean, norm: normalizeArtistName(clean) });
+        };
         // Apple Music joins track artists into one string ("A & B"): the tags say more.
         if (release && release.source !== 'apple') {
             const bandcamp = release.source === 'bandcamp';
             const discogsIds = !release.source || release.source === 'discogs';
-            for (const artist of release.artists || []) add(artist.name, { discogsId: discogsIds ? artist.id : null, mbid: artist.mbid, anv: artist.anv, role: 'album' });
+            for (const artist of release.artists || []) credit(artist.name, { discogsId: discogsIds ? artist.id : null, mbid: artist.mbid, anv: artist.anv, role: 'album' });
             discogsTracks(release).forEach((track, index) => {
                 for (const artist of track.artistRefs) {
                     // Bandcamp credits are free text ("A And B"); split them into people.
-                    if (bandcamp) for (const name of splitBandcampCredit(artist.name)) add(name, { role: 'track', track: index });
-                    else add(artist.name, { discogsId: discogsIds ? artist.id : null, mbid: artist.mbid, anv: artist.anv, role: 'track', track: index });
+                    if (bandcamp) for (const name of splitBandcampCredit(artist.name)) credit(name, { role: 'track', track: index });
+                    else credit(artist.name, { discogsId: discogsIds ? artist.id : null, mbid: artist.mbid, anv: artist.anv, role: 'track', track: index });
                 }
-                for (const name of titleFeaturedNames(track.title)) add(name, { role: 'track', track: index });
+                for (const name of titleFeaturedNames(track.title)) credit(name, { role: 'track', track: index, fromTitle: true });
             });
             state.artistCheck.basis = 'discogs';
             state.artistCheck.trackCount = discogsTracks(release).length;
         } else {
-            for (const name of splitFeatCredit(ctx.artist)) add(name, { role: 'album' });
-            ctx.tracks.forEach((track, index) => { for (const name of trackCreditNames(track)) add(name, { role: 'track', track: index }); });
+            for (const name of splitFeatCredit(ctx.artist)) credit(name, { role: 'album' });
+            ctx.tracks.forEach((track, index) => { for (const name of trackCreditNames(track)) credit(name, { role: 'track', track: index }); });
             state.artistCheck.basis = 'tags';
             state.artistCheck.trackCount = ctx.tracks.length;
+        }
+        // The source identities each name stands for on this album.
+        const identities = new Map();
+        for (const entry of credits) {
+            const id = entry.discogsId ? `d:${entry.discogsId}` : entry.mbid ? `m:${entry.mbid}` : '';
+            if (!id) continue;
+            if (!identities.has(entry.norm)) identities.set(entry.norm, new Set());
+            identities.get(entry.norm).add(id);
+        }
+        // Names each track already credits (with the name variations shown there).
+        const creditedOn = new Map();
+        for (const entry of credits) {
+            if (entry.fromTitle || entry.track === null) continue;
+            if (!creditedOn.has(entry.track)) creditedOn.set(entry.track, new Set());
+            creditedOn.get(entry.track).add(entry.norm);
+            if (entry.anv) creditedOn.get(entry.track).add(normalizeArtistName(cleanDiscogsName(entry.anv)));
+        }
+        // A Discogs id is the key; a MusicBrainz id only when the name is
+        // shared by several ids on this album (one id per name keeps the name
+        // key, as before). A name without an id joins the one identity it
+        // stands for here; shared by several, it stays apart for you to decide.
+        const keyFor = entry => {
+            if (entry.discogsId) return `d:${entry.discogsId}`;
+            const ids = identities.get(entry.norm);
+            if (entry.mbid) return ids && ids.size > 1 ? `m:${entry.mbid}` : `n:${entry.norm}`;
+            if (ids?.size === 1) { const only = [...ids][0]; return only.startsWith('d:') ? only : `n:${entry.norm}`; }
+            return `n:${entry.norm}`;
+        };
+        for (const entry of credits) {
+            if (entry.fromTitle) {
+                const named = creditedOn.get(entry.track);
+                const pieces = entry.clean.split(CREDIT_LIST_SEP).map(normalizeArtistName).filter(Boolean);
+                if (named && (named.has(entry.norm) || (pieces.length && pieces.every(piece => named.has(piece))))) continue;
+            }
+            add(keyFor(entry), entry.clean, entry);
         }
         state.artistCheck.localCount = ctx.tracks.length;
         const list = [...items.values()];
@@ -9236,17 +9633,28 @@
         return `<div class="ua-exist-box" data-state="${tone}"><div class="ua-exist-head"><span>${head}</span>${e.status === 'checking' ? '' : '<button class="ua-src-tool" type="button" data-action="existing-recheck" title="重新查网易云">↻ 重新检查</button>'}</div>${rows}${steps}</div>`;
     }
 
+    // Up to 500 songs, 100 a page. A page that fails after the first keeps
+    // what was read for this check, marked partial so it is not cached as the
+    // whole list: the next check reads it again.
+    async function readArtistSongPages(getPage) {
+        const songs = [];
+        try {
+            for (let offset = 0; offset < 500; offset += 100) {
+                const page = await getPage(offset);
+                const list = page?.songs || [];
+                songs.push(...list.map(song => normalizeText(song.name)));
+                if (!page?.more || !list.length) break;
+            }
+        } catch (error) {
+            if (!songs.length) throw error;
+            songs.partial = true;
+        }
+        return songs;
+    }
+
     async function neteaseSongs(artistId) {
         return cached(state.artistCheck.cache.neteaseSongs, artistId, async () => {
-            const songs = [];
-            try {
-                for (let offset = 0; offset < 500; offset += 100) {
-                    const page = await neteaseGet(`/api/v1/artist/songs?id=${artistId}&offset=${offset}&limit=100&order=time`);
-                    const list = page?.songs || [];
-                    songs.push(...list.map(song => normalizeText(song.name)));
-                    if (!page?.more || !list.length) break;
-                }
-            } catch (error) { if (!songs.length) throw error; }
+            const songs = await readArtistSongPages(offset => neteaseGet(`/api/v1/artist/songs?id=${artistId}&offset=${offset}&limit=100&order=time`));
             if (songs.length) return songs;
             // Older endpoint: the 50 most popular songs.
             const detail = await neteaseGet(`/api/v1/artist/${artistId}`);
@@ -9334,7 +9742,8 @@
         const uniqueFullName = fullName(top) && item.candidates.filter(fullName).length === 1;
         // Two same-name pages that both hold this artist's works: NetEase has
         // duplicate pages; the user decides which one to bind.
-        item.duplicatePages = Boolean(top && second && fullName(top) && fullName(second) && evidence(top) >= 2 && evidence(second) >= 2);
+        const rivalPage = item.candidates.slice(1).find(candidate => fullName(candidate) && evidence(candidate) >= 2);
+        item.duplicatePages = Boolean(top && fullName(top) && evidence(top) >= 2 && rivalPage);
         if (!top) item.confidence = 'none';
         else if (fullName(top) && evidence(top) >= 2 && evidence(top) > evidence(second) && !item.duplicatePages) item.confidence = 'high';
         else if (top.nameMatch && (evidence(top) >= 1 || uniqueFullName)) item.confidence = 'medium';
@@ -9346,9 +9755,17 @@
         // they may be a namesake's, so the match needs your eye.
         // The same for one unconfirmed namesake on the VocaDB family, Deezer or Apple Music.
         if (item.worksUnconfirmed && /Bandcamp|VocaDB|TouhouDB|UtaiteDB|Deezer|Apple Music/.test(item.worksSource || '') && item.confidence === 'high') item.confidence = 'medium';
+        // An automatic pick lasts only while the evidence still makes it one.
+        // Your own picks and the artist library's are never undone here.
+        if (item.autoChosen && item.chosenId && (item.confidence !== 'high' || item.chosenId !== top?.id)) {
+            item.chosenId = null;
+            item.chosenName = '';
+            item.autoChosen = false;
+        }
         if (item.confidence === 'high' && !item.chosenId) {
             item.chosenId = top.id;
             item.chosenName = top.name;
+            item.autoChosen = true;
         }
     }
 
@@ -9641,8 +10058,7 @@
                         if (isCancelled()) return;
                         const songs = await neteaseSongs(candidate.id).catch(() => []);
                         candidate.songCount = songs.length;
-                        const hits = songs.filter(song => trackTitleHit(songMatchKey(song), trackNames));
-                        candidate.trackOverlap = [...new Set([...(candidate.trackOverlap || []), ...hits])];
+                        addTrackEvidence(candidate, songs, key => trackNames.find(entry => (entry.prefix ? key.startsWith(entry.key) : key === entry.key))?.key || '');
                     }
                     scoreArtistCandidates(item);
                 }
@@ -9776,6 +10192,26 @@
         return [...out.values()];
     }
 
+    // NetEase may list one song twice ("X" and "X.flac"), and a cut Discogs
+    // title can match several songs: each reference work, and each song,
+    // counts once. The matched NetEase titles are kept for display.
+    function addTrackEvidence(candidate, songs, referenceOf) {
+        const refs = new Set(candidate.trackRefs || []);
+        const seen = new Set(candidate.trackSongKeys || []);
+        const shown = [...(candidate.trackOverlap || [])];
+        for (const song of songs) {
+            const songKey = songMatchKey(song);
+            const ref = songKey ? referenceOf(songKey) : '';
+            if (!ref || refs.has(ref) || seen.has(songKey)) continue;
+            refs.add(ref);
+            seen.add(songKey);
+            shown.push(song);
+        }
+        candidate.trackRefs = [...refs];
+        candidate.trackSongKeys = [...seen];
+        candidate.trackOverlap = shown;
+    }
+
     function trackTitleHit(songKey, list) {
         return Boolean(songKey) && list.some(entry => (entry.prefix ? songKey.startsWith(entry.key) : songKey === entry.key));
     }
@@ -9830,8 +10266,7 @@
                 done++;
                 item.trackProgress = { done, total };
                 candidate.songCount = songs.length;
-                const hits = songs.filter(song => titles.has(songMatchKey(song)) || trackTitleHit(songMatchKey(song), cutNames));
-                candidate.trackOverlap = [...new Set([...(candidate.trackOverlap || []), ...hits])];
+                addTrackEvidence(candidate, songs, key => (titles.has(key) ? key : cutNames.find(entry => key.startsWith(entry.key))?.key || ''));
                 renderArtistCheck();
             }
             item.trackCompared = true;
@@ -9846,6 +10281,7 @@
     function chooseArtistCandidate(key, id) {
         const item = state.artistCheck.items.find(entry => entry.key === key);
         if (!item) return;
+        item.autoChosen = false;
         if (item.chosenId === Number(id)) { item.chosenId = null; item.chosenName = ''; }
         else {
             item.newName = '';
@@ -9867,6 +10303,7 @@
             item.newName = text;
             item.chosenId = null;
             item.chosenName = '';
+            item.autoChosen = false;
         }
         renderArtistCheck();
     }
@@ -9910,12 +10347,8 @@
 
     // Writes per-track artists straight into the track table (same mechanism
     // as the automatic track artist fill), so VA albums need no edit dialogs.
-    function applyArtistsToTracks() {
-        const ctx = discogsAlbumContext();
-        if (state.artistCheck.basis === 'discogs' && state.artistCheck.trackCount !== ctx.tracks.length) {
-            const source = sourceNameOf(selectedDiscogsRelease());
-            return showToast(`${source} ${state.artistCheck.trackCount} 首、本地 ${ctx.tracks.length} 首，曲目数不一致，无法按顺序对应`, 'error', 5000);
-        }
+    function applyArtistsToTracks(components = getJaComponents()) {
+        const ctx = discogsAlbumContext(components);
         // A track with two artists gets two separate artist entries. If one of
         // them is still undecided the track is left alone, not half-filled.
         // A track without its own artist credit (most single-artist releases on
@@ -9923,21 +10356,30 @@
         // album artists; a "(feat. B)" guest is added on top of them.
         const release = state.artistCheck.basis === 'discogs' ? selectedDiscogsRelease() : null;
         const remoteTracks = release ? discogsTracks(release) : null;
+        // The artist list numbers tracks as the release does. Each local file
+        // is first matched to its release track, so a missing or extra track no
+        // longer shifts the rest; a file without a counterpart is left alone.
+        if (state.artistCheck.basis === 'discogs' && !release) return showToast('列出艺人时用的资料版本不在了，请在“艺人”里点“重新列出”', 'error', 5000);
+        const map = remoteTracks ? alignReleaseTracks(remoteTracks, ctx.tracks) : null;
+        const releaseIndexOf = new Map();
+        if (map) map.pairs.forEach((localIndex, index) => { if (localIndex >= 0) releaseIndexOf.set(localIndex, index); });
         const albumItems = state.artistCheck.items.filter(item => item.roles.has('album'));
         const pending = [];
-        const perTrack = ctx.tracks.map((track, index) => {
+        const unpaired = [];
+        const perTrack = ctx.tracks.map((track, localIndex) => {
+            const index = map ? releaseIndexOf.get(localIndex) : localIndex;
+            if (index === undefined) { unpaired.push(localIndex); return null; }
             let onTrack = state.artistCheck.items.filter(item => item.tracks.includes(index));
             const ownCredit = remoteTracks ? (remoteTracks[index]?.artistRefs?.length || 0) > 0 : onTrack.length > 0;
             if (!ownCredit) onTrack = [...new Set([...albumItems, ...onTrack])];
             const artists = onTrack.map(chosenArtist);
             if (!onTrack.length || artists.some(artist => !artist)) {
-                pending.push({ index, names: onTrack.filter(item => !chosenArtist(item)).map(item => item.name) });
+                pending.push({ index: localIndex, names: onTrack.filter(item => !chosenArtist(item)).map(item => item.name) });
                 return null;
             }
             return [...new Map(artists.map(artist => [trackArtistKey(artist), artist])).values()];
         });
-        const indexByFile = new Map(ctx.tracks.map((track, index) => [track.fileName, index]));
-        const components = getJaComponents();
+        const indexByKey = new Map(ctx.tracks.map((track, index) => [track.key, index]));
         const assignments = assignTagsToTracks(components);
         let updated = 0;
         let unresolved = 0;
@@ -9947,7 +10389,7 @@
             let changed = false;
             const next = dataSource.map(row => {
                 const entry = assignments.get(row);
-                const index = entry ? indexByFile.get(entry.fileName) : undefined;
+                const index = entry ? indexByKey.get(entry.key) : undefined;
                 if (index === undefined) return row;
                 const artists = perTrack[index];
                 if (!artists) { unresolved++; return row; }
@@ -9964,7 +10406,8 @@
         const numbers = pending.map(entry => entry.index + 1);
         const which = numbers.length ? `第 ${numbers.length > 6 ? `${numbers.slice(0, 5).join('、')}… 等 ${numbers.length}` : numbers.join('、')} 首` : '';
         const why = names.length ? `${names.slice(0, 3).join('、')}${names.length > 3 ? ` 等 ${names.length} 位` : ''}还没在“艺人”里选定` : '没有可用的艺人';
-        const rest = unresolved ? `${which}没写入：${why}` : '';
+        const strays = unpaired.length ? `${unpaired.length} 首在${sourceNameOf(release)}里没有对应，没有改` : '';
+        const rest = [pending.length ? `${which}没写入：${why}` : '', strays].filter(Boolean).join('；');
         showToast(updated ? `已写入 ${updated} 首曲目的艺人${rest ? `；${rest}` : ''}` : rest || '曲目艺人已经和选定的一致，不用再写', updated ? 'success' : 'info', 6000);
     }
 
@@ -10025,6 +10468,130 @@
     // UnavailableEternity/ncm-upload-assistant is replaced with "owner/name" when the release is built.
     const FEEDBACK_REPO = 'UnavailableEternity/ncm-upload-assistant';
     const feedbackRepoReady = () => /^[\w.-]+\/[\w.-]+$/.test(FEEDBACK_REPO);
+
+    // ---- Update reminder. At most every 12 hours (an hour after a failed
+    // try), one tab asks GitHub for the latest release's version number: a
+    // plain request without cookies that carries nothing from the page. A
+    // newer version shows one line in the panel until that version is
+    // dismissed or installed. Tampermonkey's own update check is separate.
+    const UPDATE_KEY = 'upload-assistant.update.v1';
+    const UPDATE_INTERVAL = 12 * 3600 * 1000;
+    const UPDATE_RETRY = 3600 * 1000;
+
+    function compareVersions(a, b) {
+        const parse = value => String(value || '').trim().replace(/^v/i, '').split(/[.+-]/).slice(0, 3).map(part => Number.parseInt(part, 10) || 0);
+        const x = parse(a);
+        const y = parse(b);
+        for (let index = 0; index < 3; index++) {
+            if ((x[index] || 0) !== (y[index] || 0)) return (x[index] || 0) > (y[index] || 0) ? 1 : -1;
+        }
+        return 0;
+    }
+
+    function readUpdateState() {
+        try {
+            const raw = JSON.parse(localStorage.getItem(UPDATE_KEY) || '{}');
+            return raw && typeof raw === 'object' ? raw : {};
+        } catch (error) { return {}; }
+    }
+
+    function writeUpdateState(patch) {
+        const next = { ...readUpdateState(), ...patch };
+        try { localStorage.setItem(UPDATE_KEY, JSON.stringify(next)); } catch (error) { /* ignore */ }
+        return next;
+    }
+
+    const updateCheckEnabled = () => state.defaults?.updateCheck !== false && feedbackRepoReady();
+    const updateInstallUrl = () => `https://github.com/${FEEDBACK_REPO}/releases/latest/download/Upload-Assistant.user.js`;
+
+    function releaseFromGithub(raw) {
+        const version = String(raw?.tag_name || '').trim().replace(/^v/i, '');
+        if (!/^\d+\.\d+(?:\.\d+)?$/.test(version)) return null;
+        const page = String(raw?.html_url || '');
+        return { version, url: /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/releases\//.test(page) ? page : `https://github.com/${FEEDBACK_REPO}/releases/latest` };
+    }
+
+    // force: the "现在检查" button (ignores the interval and the switch).
+    async function checkForUpdate({ force = false, fetchImpl = (...args) => fetch(...args), now = Date.now() } = {}) {
+        if (!feedbackRepoReady() || (!force && !updateCheckEnabled())) return null;
+        const saved = readUpdateState();
+        const wait = saved.failed ? UPDATE_RETRY : UPDATE_INTERVAL;
+        const last = Number(saved.checkedAt) || 0;
+        if (!force && last && now - last < wait) return saved;
+        // Claimed first, so other tabs that open meanwhile don't ask too.
+        writeUpdateState({ checkedAt: now, failed: true });
+        try {
+            const response = await fetchImpl(`https://api.github.com/repos/${FEEDBACK_REPO}/releases/latest`, { credentials: 'omit', headers: { Accept: 'application/vnd.github+json' } });
+            // 404: no release published yet, which is not worth asking every hour.
+            if (response.status === 404) return writeUpdateState({ checkedAt: now, failed: false, latest: '', url: '' });
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+            const release = releaseFromGithub(await response.json());
+            if (!release) throw new Error('no version number in the release');
+            const next = writeUpdateState({ checkedAt: now, failed: false, latest: release.version, url: release.url });
+            renderUpdateNotice();
+            return next;
+        } catch (error) {
+            log('Update', 'Check failed', error);
+            if (force) throw error;
+            return readUpdateState();
+        }
+    }
+
+    function pendingUpdate(saved = readUpdateState()) {
+        if (!updateCheckEnabled() || !saved.latest || compareVersions(saved.latest, UA_VERSION) <= 0) return null;
+        if (saved.dismissed && compareVersions(saved.dismissed, saved.latest) >= 0) return null;
+        return { version: saved.latest, url: saved.url || `https://github.com/${FEEDBACK_REPO}/releases/latest` };
+    }
+
+    function updateNoticeMarkup() {
+        const update = pendingUpdate();
+        if (!update) return '';
+        return `<div class="ua-update" role="status"><span>有新版本 <b>${escapeArtistHtml(update.version)}</b></span>`
+            + `<a href="${escapeArtistHtml(updateInstallUrl())}" target="_blank" rel="noopener" title="打开安装页，在 Tampermonkey 里点“更新”">更新</a>`
+            + `<a href="${escapeArtistHtml(update.url)}" target="_blank" rel="noopener" title="在 GitHub 上看这一版改了什么">更新说明</a>`
+            + `<button class="ua-icon-btn" type="button" data-action="update-dismiss" title="这个版本不再提醒" aria-label="这个版本不再提醒">✕</button></div>`;
+    }
+
+    function renderUpdateNotice() {
+        const slot = document.getElementById(RESEARCH_PANEL_ID)?.querySelector('[data-role="update"]');
+        if (slot) setHtmlIfChanged(slot, updateNoticeMarkup());
+    }
+
+    function dismissUpdate() {
+        const saved = readUpdateState();
+        if (saved.latest) writeUpdateState({ dismissed: saved.latest });
+        renderUpdateNotice();
+    }
+
+    async function checkForUpdateNow(button) {
+        if (button) { button.disabled = true; button.textContent = '检查中…'; }
+        try {
+            const saved = await checkForUpdate({ force: true });
+            const latest = saved?.latest;
+            if (latest && compareVersions(latest, UA_VERSION) > 0) {
+                // Asked for by hand: show it again even if it was dismissed.
+                writeUpdateState({ dismissed: '' });
+                renderUpdateNotice();
+                showToast(`有新版本 ${latest}，面板顶部可以更新`, 'success', 5000);
+            } else {
+                showToast(`已经是最新版本（${UA_VERSION}）`, 'success');
+            }
+        } catch (error) {
+            showToast('没能连上 GitHub，稍后再试', 'error');
+        } finally {
+            if (button?.isConnected) { button.disabled = false; button.textContent = '现在检查'; }
+        }
+    }
+
+    function scheduleUpdateCheck() {
+        renderUpdateNotice();
+        if (state.updateCheckScheduled) return;
+        state.updateCheckScheduled = true;
+        // Another tab may check or dismiss: follow it.
+        window.addEventListener('storage', event => { if (event.key === UPDATE_KEY) renderUpdateNotice(); });
+        // After the page has settled; nothing else waits on this.
+        setTimeout(() => { checkForUpdate().catch(() => {}); }, 8000);
+    }
     const CONFIDENCE_TEXT = { high: '高', medium: '中', low: '低', none: '未找到' };
 
     function artistFeedbackText(item) {
@@ -10180,7 +10747,7 @@
         const pendingCount = check.items.filter(artistNeedsWork).length;
         const shown = check.onlyPending ? check.items.filter(artistNeedsWork) : check.items;
         const progress = check.progress ? `<div class="ua-status-line"><span class="ua-spinner"></span>正在核对 ${escapeArtistHtml(check.progress.label)}（${check.progress.done + 1} / ${check.progress.total}）</div><div class="ua-progress"><i style="width:${Math.round((check.progress.done / Math.max(1, check.progress.total)) * 100)}%"></i></div>` : '';
-        const countNote = check.basis === 'discogs' && check.localCount && check.trackCount !== check.localCount ? `<div class="ua-ac-hint">${basisSource} ${check.trackCount} 首、本地 ${check.localCount} 首，“应用到曲目”需要两边曲目数一致。</div>` : '';
+        const countNote = check.basis === 'discogs' && check.localCount && check.trackCount !== check.localCount ? `<div class="ua-ac-hint">${basisSource} ${check.trackCount} 首、本地 ${check.localCount} 首，“应用到曲目”只写入两边对得上的曲目。</div>` : '';
         const chosenCount = check.items.filter(item => item.chosenId || item.newName).length;
         setHtmlIfChanged(root, `
             ${check.items.length ? `<div class="ua-seg" role="group" aria-label="筛选艺人">
@@ -10408,9 +10975,20 @@
     function rememberArtistSelection(input, artist) {
         if (!(input instanceof HTMLInputElement) || !artist) return;
         let keys = state.selectedArtistKeys.get(input);
-        if (!keys) { keys = new Set(); state.selectedArtistKeys.set(input, keys); }
-        keys.add(artistKey(artist));
+        if (!keys) { keys = new Map(); state.selectedArtistKeys.set(input, keys); }
+        keys.set(artistKey(artist), normalizeArtistName(artist.artistName));
         rememberArtist(artist.artistName, artist.artistId);
+    }
+
+    // Picks remembered for a field, minus the ones since removed in NetEase's
+    // own field (only names can be read there: a name still shown keeps every
+    // pick of that name).
+    function liveArtistKeys(input) {
+        const keys = state.selectedArtistKeys.get(input);
+        if (!keys) return null;
+        const shown = new Set(selectedArtistLabels(input).map(normalizeArtistName));
+        for (const [key, name] of keys) if (!shown.has(name)) keys.delete(key);
+        return keys;
     }
 
     function activeArtistInput(fallback = false) {
@@ -10494,7 +11072,7 @@
     async function fillArtist(artist) {
         const input = activeArtistInput(true);
         const expectedName = canonicalArtistName(artist.artistId) || artist.artistName;
-        const selectedKeys = state.selectedArtistKeys.get(input);
+        const selectedKeys = liveArtistKeys(input);
         if (!input || state.pendingArtistFill || selectedKeys?.has(artistKey(artist)) ||
             selectedArtistLabels(input).map(normalizeArtistName).includes(normalizeArtistName(expectedName))) return;
         state.pendingArtistFill = artist;
@@ -10916,7 +11494,7 @@
             ${P} .ua-track-main{flex:1;min-width:0}
             ${P} .ua-track-title{display:block;overflow-wrap:anywhere}
             ${P} .ua-track-artist,${P} .ua-track-local{display:block;color:var(--ua-muted);font-size:12px;overflow-wrap:anywhere}
-            ${P} .ua-track[data-state="diff"] .ua-track-local,${P} .ua-track[data-state="missing"] .ua-track-local{color:var(--ua-warn)}
+            ${P} .ua-track[data-state="diff"] .ua-track-local,${P} .ua-track[data-state="missing"] .ua-track-local,${P} .ua-track[data-state="extra"] .ua-track-local{color:var(--ua-warn)}
             ${P} .ua-track[data-state="diff"]{background:linear-gradient(to right,var(--ua-warn-soft),transparent 60%)}
             ${P} .ua-track-time{flex:none;color:var(--ua-muted);font-variant-numeric:tabular-nums}
             ${P} .ua-track-time b{color:var(--ua-warn);font-weight:500}
@@ -11145,6 +11723,12 @@
             ${P} .ua-group-head{margin:12px 0 6px;font-size:12px;font-weight:600}
             ${P} .ua-group-head[data-level="bad"]{color:var(--ua-bad)}
             ${P} .ua-group-head[data-level="warn"]{color:var(--ua-warn)}
+            ${P} .ua-update{display:flex;align-items:center;gap:10px;margin:-2px 12px 8px;padding:4px 4px 4px 10px;border:1px solid var(--ua-border);border-radius:8px;color:var(--ua-sub);font-size:12px}
+            ${P} .ua-update span{flex:1;min-width:0}
+            ${P} .ua-update b{color:var(--ua-text);font-weight:600}
+            ${P} .ua-update a{color:var(--ua-accent);font-weight:500;text-decoration:none}
+            ${P} .ua-update a:hover{text-decoration:underline}
+            ${P} .ua-update .ua-icon-btn{width:22px;height:22px;font-size:11px}
             ${P} .ua-banner{margin:0 12px 10px;padding:10px 10px;border-radius:10px;background:var(--ua-ok-soft);color:var(--ua-ok);font-size:12px;line-height:1.55}
             ${P} .ua-banner[data-state="warn"]{background:var(--ua-warn-soft);color:var(--ua-warn)}
             ${P} .ua-banner .ua-flex{margin-top:8px}
@@ -11481,6 +12065,8 @@
                 const form = panel.querySelector('[data-role="add-form"]');
                 form.hidden = !form.hidden;
                 if (!form.hidden) setTimeout(() => form.elements.artistName.focus(), 0);
+            } else if (action === 'update-check-now') {
+                checkForUpdateNow(button);
             } else if (action === 'apply-defaults') {
                 if (!applyConfiguredDefaults(true)) showToast('没有找到网易云专辑表单，请刷新页面后再试', 'error');
                 else showToast('默认设置已应用到页面', 'success');
@@ -11536,6 +12122,11 @@
             } else if (setting === 'cropJpeg' || setting === 'uploadTimeout') {
                 state.defaults[setting] = event.target.checked;
                 persistDefaults();
+            } else if (setting === 'updateCheck') {
+                state.defaults.updateCheck = event.target.checked;
+                persistDefaults();
+                renderUpdateNotice();
+                if (event.target.checked) checkForUpdate().catch(() => {});
             } else if (setting === 'syncAlbumFields' || setting === 'autoTrackOrder') {
                 state.defaults[setting] = event.target.checked;
                 if (setting === 'syncAlbumFields') state.albumSnapshot = null;
@@ -11686,6 +12277,10 @@
             <div class="ua-group-title">上传</div>
             ${toggle('uploadTimeout', '网易云上传卡住时自动重试')}
             <div class="ua-muted" style="margin:2px 0 6px 40px;font-size:12px;line-height:1.5">网易云上传出错时会自己换服务器重试，但卡住又不报错时会一直等下去（常见的是停在 22%）。开启后，一块数据超时（至少 15 秒，大块按 64 KB/s 计算）就按出错处理，让它重试。封面和音频都适用。</div>
+            <div class="ua-group-title">更新</div>
+            ${toggle('updateCheck', '有新版本时在面板顶部提醒')}
+            <div class="ua-muted" style="margin:2px 0 6px 40px;font-size:12px;line-height:1.5">每 12 小时最多向 GitHub 问一次最新版本号，不带 Cookie，也不带页面上的任何内容。Tampermonkey 自己也会按设置检查更新，这里只是提醒。</div>
+            <div class="ua-flex" style="margin:0 0 6px 40px"><button class="ua-btn" type="button" data-action="update-check-now">现在检查</button><span class="ua-muted" style="font-size:12px">当前 ${escapeArtistHtml(UA_VERSION)}</span></div>
             <div class="ua-group-title">专辑默认值</div>
             <div class="ua-field-grid">
                 <div class="ua-field"><label>类型</label><select class="ua-select" data-setting="albumType">
@@ -12090,6 +12685,7 @@
         installArtistNetworkBridge();
         ensureArtistPanel();
         ensureResearchPanel();
+        scheduleUpdateCheck();
         ensureArtistPopover();
         ensureArtistQuickTriggers();
         setTimeout(ensureArtistQuickTriggers, 1200);

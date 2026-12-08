@@ -41,7 +41,7 @@
 3. 点 **[安装最新版](https://github.com/UnavailableEternity/ncm-upload-assistant/releases/latest/download/Upload-Assistant.user.js)**，在 Tampermonkey 弹出的页面里点“安装”。
 4. 打开[网易云音乐网页版](https://music.163.com/)并登录。
 
-脚本带有更新地址，Tampermonkey 会定期到 GitHub 检查新版本。想马上更新，在 Tampermonkey 管理面板里点“检查更新”。
+脚本带有更新地址，Tampermonkey 会定期到 GitHub 检查新版本。有新版本时，面板顶部也会多一行提醒，点“更新”就能装，这个提醒可以在设置里关掉。想马上更新，在 Tampermonkey 管理面板里点“检查更新”。
 
 ## 使用
 
@@ -62,7 +62,7 @@ Discogs 从 2026 年 12 月 1 日起要求登录才能用接口。到 Discogs �
 
 ## 隐私和声明
 
-脚本不向作者发送任何数据，也不做统计。查资料时，专辑名和艺人名会发给上面列出的资料库。设置、token、艺人库和缓存都只存在你的浏览器里，详见 [PRIVACY.md](PRIVACY.md)。
+脚本不向作者发送任何数据，也不做统计。查资料时，专辑名和艺人名会发给上面列出的资料库。检查更新时只向 GitHub 读一次最新版本号，什么也不带。设置、token、艺人库和缓存都只存在你的浏览器里，详见 [PRIVACY.md](PRIVACY.md)。
 
 这是个人开发的非官方工具，与网易云音乐、Discogs、MusicBrainz、Bandcamp、Apple、Deezer 和 VocaDB 都没有关联，也没有得到它们的认可或赞助。使用时请遵守网易云音乐用户wiki的规则和各资料来源的使用条款。上传的内容和提交的修改由你自己负责。
 

@@ -12,6 +12,8 @@ Upload Assistant 只在 `music.163.com` 上运行。它没有服务器，不收�
 - 查询缓存：含 Discogs 结果的存 6 小时，其他的存 14 天
 - 批量替换无损的提交记录：存 30 天，免得审核期间重复提交
 - 界面状态，比如面板位置和打开着的上传页列表
+- 更新提醒：上次检查的时间、查到的最新版本号，以及你点过“不再提醒”的版本
+- 被拒绝访问的资料来源：哪个来源拒绝了当前网络，存 30 分钟，期间不自动请求它
 
 ## 会发出的网络请求
 
@@ -24,8 +26,9 @@ Upload Assistant 只在 `music.163.com` 上运行。它没有服务器，不收�
 | Apple Music（`itunes.apple.com` 搜索接口） | 查询资料 | 专辑名和艺人名 |
 | Deezer（`api.deezer.com`、`dzcdn.net`） | 查询资料和取封面 | 专辑名和艺人名 |
 | VocaDB / TouhouDB / UtaiteDB | 查询资料 | 专辑名和艺人名 |
+| GitHub（`api.github.com`） | 检查有没有新版本，每 12 小时最多一次（设置里可以关掉） | 不带任何内容，也不带 Cookie，只读回最新版本号 |
 
-每个资料来源都可以在面板的“设置”里单独关掉。面板里还有 RYM、Album of the Year、VGMdb、YouTube 等外部搜索链接，只有你点了才会在新标签页打开。
+每个资料来源和更新提醒都可以在面板的“设置”里单独关掉。面板里还有 RYM、Album of the Year、VGMdb、YouTube 等外部搜索链接，只有你点了才会在新标签页打开。
 
 ## 反馈
 
