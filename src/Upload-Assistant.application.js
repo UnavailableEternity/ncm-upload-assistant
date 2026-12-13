@@ -6,7 +6,9 @@
     // just gets the "＋ 上传专辑" entry in the top bar.
     const UA_SHELL = window.top === window && Boolean(document.querySelector('#g_iframe'));
 
-    const UA_VERSION = '3.1.4';
+    const UA_VERSION = '3.1.5';
+    const UA_REVIEW_BUILD = false; // Only the local review builder flips this.
+    const UA_DISPLAY_VERSION = UA_REVIEW_BUILD ? UA_VERSION + ' · 本地试用' : UA_VERSION;
 
     // Release and Dev Loader builds may both be enabled by accident. The first
     // instance in a realm owns the page; later ones only report the conflict.
@@ -36,7 +38,7 @@
         tasks: Object.fromEntries(Object.entries(perf.tasks).map(([label, entry]) => [label, { n: entry.n, avgMs: +(entry.total / entry.n).toFixed(2), maxMs: +entry.max.toFixed(1), totalMs: Math.round(entry.total) }]))
     });
 
-    console.log(`%c✅ Upload Assistant ${UA_VERSION} active`, 'color:blue;font-size:14px');
+    console.log(`%c✅ Upload Assistant ${UA_DISPLAY_VERSION} active`, 'color:blue;font-size:14px');
 
     // =========================================================
     // 网易云页面适配层：所有依赖网易云内部实现的选择器和模块编号集中在这里
@@ -3317,15 +3319,94 @@
         return score;
     }
 
-    // Pairs each release track with at most one local file, both kept in
-    // order, so a missing or extra track leaves a gap instead of shifting every
-    // track after it. A pair needs real evidence (trackPairScore); two tracks
-    // swapped on the page are paired when their titles say so and nothing
-    // else does. With nothing to compare (no titles, no durations) and the
-    // same number of tracks, tracks pair by position as before, marked weak.
-    // The comparison, "采用" and "应用到曲目" all use this one map.
     const genericTrackTitle = title => /^(?:track|曲目|音轨)?0*\d+(?:(?:flac|wav|mp3|ape|m4a))?$/i.test(normalizeForMatch(title));
 
+    // Order + duration are weak evidence when different songs have the same
+    // length. Keep the ordered alignment everywhere except a demonstrated
+    // crossing of unique tag titles. A duplicate or ambiguous entry inside
+    // that region is not safe to adopt or to use for per-track artists.
+    function reconcileReorderedTitles(remote, local, pairs) {
+        const key = track => {
+            const title = normalizeText(track.title);
+            const bare = title.replace(/\s*[([（【][^)\]）】]*[)\]）】]\s*/g, ' ').trim();
+            return !bare || genericTrackTitle(bare) || GENERIC_TRACK_TITLE.test(bare) ? '' : normalizeForMatch(title);
+        };
+        const indices = keys => {
+            const out = new Map();
+            keys.forEach((title, i) => {
+                if (!title) return;
+                if (!out.has(title)) out.set(title, []);
+                out.get(title).push(i);
+            });
+            return out;
+        };
+        const remoteKeys = remote.map(key);
+        const hints = local.map(key);
+        const rightHints = indices(hints);
+        const left = indices(remoteKeys);
+        const right = indices(hints.map((title, i) => local[i].fromFileName ? '' : title));
+        const anchors = [];
+        for (const [title, hits] of left) {
+            const matches = right.get(title);
+            if (hits.length === 1 && matches?.length === 1) anchors.push([hits[0], matches[0]]);
+        }
+        // Mark entire crossing spans in each sequence without disturbing
+        // unrelated tracks. Difference arrays avoid scanning every span.
+        const rDelta = new Array(remote.length + 1).fill(0);
+        const lDelta = new Array(local.length + 1).fill(0);
+        for (let a = 0; a < anchors.length; a++) {
+            const [i, j] = anchors[a];
+            for (let b = a + 1; b < anchors.length; b++) {
+                const [k, l] = anchors[b];
+                if (j <= l) continue;
+                rDelta[i]++; rDelta[k + 1]--;
+                lDelta[l]++; lDelta[j + 1]--;
+            }
+        }
+        const mark = differences => {
+            let count = 0;
+            return differences.map(delta => (count += delta) > 0);
+        };
+        const crossedRemote = mark(rDelta);
+        const crossedLocal = mark(lDelta);
+        const conflicts = new Set();
+        const reassigned = anchors.filter(([i, j]) => crossedRemote[i] || crossedLocal[j]);
+        const reserved = new Set(reassigned.map(([, j]) => j));
+        for (let i = 0; i < pairs.length; i++) {
+            const j = pairs[i];
+            if (crossedRemote[i] || (j >= 0 && (crossedLocal[j] || reserved.has(j)))) {
+                pairs[i] = -1;
+                conflicts.add(i);
+            }
+        }
+        for (const [i, j] of reassigned) {
+            const durationGap = remote[i].duration && local[j].duration ? Math.abs(remote[i].duration - local[j].duration) : null;
+            const disc = releaseTrackNumber(remote[i].position).disc;
+            if ((durationGap !== null && durationGap > 5) || (disc && local[j].discNo && disc !== Number(local[j].discNo))) {
+                conflicts.add(i);
+                pairs[i] = -1;
+                continue;
+            }
+            pairs[i] = j;
+            conflicts.delete(i);
+        }
+        // Duplicated titles may not themselves be anchors. A positional pair
+        // with two conflicting tag titles and an exact rival is not a safe
+        // fallback; simply leave it unmatched rather than guessing the order.
+        for (let i = 0; i < pairs.length; i++) {
+            const j = pairs[i];
+            const a = remoteKeys[i];
+            const b = hints[j];
+            if (j < 0 || !a || !b || a === b || (!rightHints.has(a) && !left.has(b))) continue;
+            pairs[i] = -1;
+            conflicts.add(i);
+        }
+        return conflicts;
+    }
+
+    // Ordered alignment first; only a proven title crossing can override it.
+    // Missing/extra tracks still leave gaps; weak positional pairs cannot be
+    // batch adopted. Comparison, title adoption and artist apply share this map.
     function alignReleaseTracks(remote, local) {
         const n = remote.length;
         const m = local.length;
@@ -3353,9 +3434,10 @@
             const rivals = remote.filter((track, k) => k !== i && pairs[k] < 0 && normalizeForMatch(track.title) === key).length;
             if (hits.length === 1 && !rivals) { pairs[i] = hits[0]; used.add(hits[0]); }
         }
+        const conflicts = reconcileReorderedTitles(remote, local, pairs);
         const weak = new Set();
         if (n && n === m && pairs.every((j, i) => j === -1 || j === i)) {
-            const open = pairs.map((j, i) => i).filter(i => pairs[i] === -1);
+            const open = pairs.map((j, i) => i).filter(i => pairs[i] === -1 && !conflicts.has(i));
             const clash = open.some(i => {
                 const file = local[i];
                 const track = remote[i];
@@ -3373,7 +3455,7 @@
             if (!clash) for (const i of open) { pairs[i] = i; weak.add(i); }
         }
         const taken = new Set(pairs.filter(j => j >= 0));
-        return { pairs, weak, extra: local.map((file, j) => j).filter(j => !taken.has(j)) };
+        return { pairs, weak, conflicts, extra: local.map((file, j) => j).filter(j => !taken.has(j)) };
     }
 
     function scoreDiscogsRelease(release, ctx) {
@@ -3906,7 +3988,7 @@
         }));
         if (isCancelled()) return null;
         if (!candidates.length && firstError) throw firstError;
-        return { candidates, tried };
+        return { candidates, tried, partialError: firstError?.message || (firstError ? String(firstError) : '') };
     }
 
     async function applyBandcampCover(release) {
@@ -3934,7 +4016,7 @@
     // Bumped whenever a source's parsed result changes shape or content (here:
     // VocaDB credits split by its artist list, oversized releases cut down), so
     // lookups saved by an older version are searched again.
-    const LOOKUP_CACHE_VERSION = 3;
+    const LOOKUP_CACHE_VERSION = 4;
     const LOOKUP_CACHE_LIMIT = 25;
     const LOOKUP_CACHE_TTL = 14 * 24 * 3600 * 1000;
     // Discogs API terms: data may not be shown when it is more than six hours
@@ -3948,7 +4030,12 @@
 
     function lookupCacheKey(ctx) {
         if (!ctx.album) return '';
-        return [normalizeForMatch(ctx.album), normalizeArtistName(ctx.artist || ''), ctx.tracks.length, ctx.tracks.map(track => Math.round((track.duration || 0) / 10)).join('.')].join('|');
+        const d = state.discogs;
+        return JSON.stringify([normalizeText(ctx.album), normalizeText(ctx.artist), ctx.releaseId || null,
+            normalizeText(ctx.catno), normalizeText(ctx.label), normalizeText(ctx.year),
+            [Boolean(d.token), ...['bandcamp', 'musicbrainz', 'apple', 'deezer', 'vocadb'].map(name => d[name] !== false)],
+            ctx.tracks.map(track => [normalizeText(track.title), Number(track.duration) || null, track.trackNo || null, track.discNo || null,
+                Boolean(track.fromFileName), track.artists || []])]);
     }
 
     function trimReleaseForCache(release) {
@@ -3978,7 +4065,15 @@
 
     function saveLookupCache(ctx, result) {
         const key = lookupCacheKey(ctx);
-        if (!key || !result || !['ready', 'empty'].includes(result.status)) return;
+        if (!key || !result) return;
+        if (result.discogsError || result.bandcamp?.error || Object.values(result.sourceErrors || {}).some(Boolean)
+            || Object.values(state.discogs.sourceStatus || {}).some(status => status === 'error' || status === 'partial')) {
+            // Do not let a previous conclusion mask a failed refresh.
+            try { localStorage.setItem(LOOKUP_CACHE_KEY, JSON.stringify(readLookupCache().filter(item => item.key !== key))); }
+            catch (error) { /* ignore unavailable storage */ }
+            return;
+        }
+        if (!['ready', 'empty'].includes(result.status)) return;
         const releases = {};
         for (const candidate of result.candidates.slice(0, 6)) {
             const release = state.discogs.releases.get(candidate.id);
@@ -3999,6 +4094,8 @@
         const key = lookupCacheKey(ctx);
         const entry = key && readLookupCache().find(item => item.key === key);
         if (!entry || entry.v !== LOOKUP_CACHE_VERSION) return null;
+        if (ctx.releaseId && state.discogs.token && !entry.result?.candidates?.some(candidate => candidate.pinned
+            && String(candidate.id) === String(ctx.releaseId) && (candidate.source || 'discogs') === 'discogs')) return null;
         if (state.discogs.token && entry.result?.searched?.discogs === false) return null;
         if ((state.discogs.musicbrainz !== false || state.discogs.apple !== false) && entry.result?.searched?.musicbrainz === undefined) return null;
         // Saved before Deezer / VocaDB existed: search again.
@@ -4233,7 +4330,7 @@
             onCandidate?.(candidate);
         }));
         if (!candidates.length && firstError) throw firstError;
-        return { candidates, tried };
+        return { candidates, tried, partialError: firstError?.message || (firstError ? String(firstError) : '') };
     }
 
     // ---- Apple Music (iTunes Search API, about 20 requests a minute)
@@ -4353,7 +4450,7 @@
             onCandidate?.(candidate);
         }));
         if (!candidates.length && firstError) throw firstError;
-        return { candidates, tried };
+        return { candidates, tried, partialError: firstError?.message || (firstError ? String(firstError) : '') };
     }
 
     // =========================================================
@@ -4432,7 +4529,7 @@
             onCandidate?.(candidate);
         }));
         if (!candidates.length && firstError) throw firstError;
-        return { candidates, tried };
+        return { candidates, tried, partialError: firstError?.message || (firstError ? String(firstError) : '') };
     }
 
     async function deezerRequest(path) {
@@ -4771,7 +4868,12 @@
         const sourceErrors = {};
         let discogsError = null;
         const settle = (name, promise) => promise.then(part => {
-            sources[name] = 'done';
+            sources[name] = part?.partialError ? 'error' : 'done';
+            if (part?.partialError) {
+                if (name === 'bandcamp') bandcamp.error = part.partialError;
+                else if (name === 'discogs') discogsError = new Error(part.partialError);
+                else sourceErrors[name] = part.partialError;
+            }
             emitSources();
             return part;
         }, error => {
@@ -5017,7 +5119,7 @@
             if (earlyNote) {
                 const session = state.autoFillSession?.run === token ? state.autoFillSession : null;
                 session?.toast?.remove();
-                showToast(earlyNote, 'info', 10000, session ? [{ label: '撤销', run: () => undoAutoFill(session.before, session.after) }] : []);
+                showToast(earlyNote, 'info', 10000, session ? [{ label: '撤销', run: () => undoAutoFill(session.undo) }] : []);
             }
             const count = list.length;
             state.discogs.requeryOnly = '';
@@ -5069,17 +5171,30 @@
         // merged values) share one toast, one log line and one undo point.
         const run = state.discogs.runId;
         const session = state.autoFillSession?.run === run ? state.autoFillSession : null;
-        const before = session ? session.before : albumFieldSnapshot();
+        const current = albumFieldSnapshot();
         const changed = applyDiscogsToForm(release, { onlyEmpty: true, auto: true });
         if (changed.length) {
+            const previous = session?.undo || {};
             const after = albumFieldSnapshot();
+            const undo = { ...previous };
+            if (changed.includes('发行公司')) undo.company = { before: previous.company?.after === current.company ? previous.company.before : current.company, after: after.company };
+            if (changed.includes('发行时间')) undo.date = { before: previous.date?.after === current.date ? previous.date.before : current, after: after.date };
+            if (changed.includes('资料来源')) {
+                const prefix = current.source && !current.source.endsWith('\n') ? current.source + '\n' : current.source;
+                if (after.source.startsWith(prefix)) {
+                    const added = after.source.slice(prefix.length).split('\n').filter(Boolean);
+                    undo.lines = [...new Set([...(previous.lines || []), ...added])];
+                    undo.source = { before: previous.source?.after === current.source ? previous.source.before : current.source, after: after.source };
+                    undo.sourceBefore = previous.sourceBefore ?? current.source;
+                }
+            }
             const from = activeMergeGroup(release) ? '多个来源' : sourceNameOf(release);
             const fields = [...new Set([...(session?.fields || []), ...changed])];
             noteActivity(() => `从 ${from} 自动填入：${fields.join('、')}`, `autofill-${run}`);
             session?.toast?.remove();
             const toast = showToast(`已${early ? '先' : ''}从 ${from} 填入：${fields.join('、')}${early ? '（其他来源查完若不同会更新，你改过的不动）' : ''}`, 'success', 9000,
-                [{ label: '撤销', run: () => undoAutoFill(before, after) }]);
-            state.autoFillSession = { run, before, after, fields, toast };
+                [{ label: '撤销', run: () => undoAutoFill(undo) }]);
+            state.autoFillSession = { run, undo, fields, toast };
         }
         return changed;
     }
@@ -5096,27 +5211,35 @@
 
     // Puts back what an automatic fill replaced, field by field, only where
     // the value is still the one it wrote (you may have edited it since).
-    function undoAutoFill(before, after) {
+    function undoAutoFill(undo) {
         const now = albumFieldSnapshot();
         const undone = [];
-        if (before.company !== after.company && now.company === after.company) {
+        if (undo.company && now.company === undo.company.after) {
             const input = document.getElementById('company');
-            if (input) { setNativeValue(input, before.company); undone.push('发行公司'); }
+            if (input) { setNativeValue(input, undo.company.before); undone.push('发行公司'); }
         }
-        if (before.date !== after.date && now.date === after.date) {
-            try { findAlbumFormInstance()?.setFieldsValue({ publishTime: before.publishTime ?? undefined }); undone.push('发行时间'); } catch (error) { /* ignore */ }
+        if (undo.date && now.date === undo.date.after) {
+            try {
+                findAlbumFormInstance()?.setFieldsValue({ publishTime: undo.date.before.publishTime ?? undefined });
+                state.autoPublishTime = undo.date.before.autoPublishTime;
+                state.autoPublishFull = undo.date.before.autoPublishFull;
+                undone.push('发行时间');
+            } catch (error) { /* ignore */ }
         }
-        if (before.source !== after.source && now.source === after.source) {
+        if (undo.lines?.length) {
             const input = getSourceInput();
-            if (input) {
+            const lines = now.source.split('\n');
+            const removable = new Set(undo.lines.filter(line => lines.filter(item => item === line).length === 1));
+            const value = now.source === undo.source.after && undo.source.before === undo.sourceBefore
+                ? undo.source.before : lines.filter(line => !removable.has(line)).join('\n');
+            if (input && value !== now.source) {
                 state.writingSource = true;
-                try { setNativeValue(input, before.source); } finally { state.writingSource = false; }
+                try { setNativeValue(input, value); } finally { state.writingSource = false; }
                 undone.push('资料来源');
             }
         }
-        state.autoFilled = before.autoFilled;
-        state.autoPublishTime = before.autoPublishTime;
-        state.autoPublishFull = before.autoPublishFull;
+        delete state.autoFilled.company;
+        delete state.autoFilled.date;
         state.discogs.autoFillBlocked = discogsAlbumContext().album || '';
         if (undone.length) noteActivity(`撤销了自动填入：${undone.join('、')}`);
         showToast(undone.length ? `已撤销：${undone.join('、')}。这张专辑不再自动填入` : '这几项已经改过了，没有撤销', 'info', 4000);
@@ -5264,7 +5387,15 @@
                 // The selected version fits the local tracks: only versions that
                 // fit them too join. Same title and count with other durations is
                 // another edit, and its label/date must not override this one.
-                if (primaryCandidate?.strong) { if (!candidate.strong) continue; }
+                if (primaryCandidate?.strong) {
+                    if (!candidate.strong) continue;
+                    const tracks = discogsTracks(release);
+                    if (count === 1 && tracks.length === 1) {
+                        const sameAlbum = Boolean(titleKey) && titleKey === albumTitleKey(release) && shareAlbumArtist(primary, release);
+                        const key = distinctiveTrackKey(discogsTracks(primary)[0].title);
+                        if (!sameAlbum && !(key && key === distinctiveTrackKey(tracks[0].title) && shareAlbumArtist(primary, release))) continue;
+                    }
+                }
                 else if (!(count > 0 && Boolean(titleKey) && discogsTracks(release).length === count && albumTitleKey(release) === titleKey && shareAlbumArtist(primary, release))) continue;
             }
             members.push(member(candidate.id, candidate, release));
@@ -5438,8 +5569,16 @@
         const release = group.primary;
         const summary = discogsSummaryFromRelease(release);
         const values = mergedValues(group);
-        const { trackSummary, trackRows, tracks, local } = trackSectionParts(release);
+        const { trackSummary, trackRows, tracks, local, alignment } = trackSectionParts(release);
         const allFit = group.members.every(member => member.candidate.strong);
+        const timeDiffs = tracks.flatMap((track, i) => {
+            const mine = local[alignment.pairs[i]];
+            return mine?.duration > 0 && track.duration > 0 && !alignment.weak.has(i) ? [Math.abs(mine.duration - track.duration)] : [];
+        });
+        const maxDiff = timeDiffs.length ? Math.max(...timeDiffs) : null;
+        const verification = !local.length ? '' : !timeDiffs.length ? ' · 主版本时长缺失'
+            : timeDiffs.length === tracks.length && tracks.length === local.length && maxDiff <= 4 ? ' · 主版本曲目数和时长吻合'
+            : ` · 主版本时长可比 ${timeDiffs.length}/${Math.max(tracks.length, local.length)}，最大差 ${Number(maxDiff.toFixed(1))} 秒`;
         const trusted = releaseTrusted(group.primaryId);
         const attribution = group.ordered.filter((member, index, list) => list.findIndex(other => other.source === member.source) === index).map(member => {
             const text = member.source === 'discogs' ? 'Data provided by Discogs'
@@ -5456,7 +5595,7 @@
                 <div class="ua-release-main">
                     <span class="ua-release-title">${escapeArtistHtml(summary.title)}</span>
                     <div class="ua-candidate-meta">${escapeArtistHtml([summary.artist, year, tracks.length ? `${tracks.length} 首` : ''].filter(Boolean).join(' · '))}</div>
-                    <span class="ua-merge-badge" data-ok="${allFit}">${group.sources.length} 个来源都是这张${allFit ? ' · 曲目数和时长吻合' : ''}</span>
+                    <span class="ua-merge-badge" data-ok="${allFit}">${group.sources.length} 个来源都是这张${verification}</span>
                     <div>${attribution}</div>
                 </div>
                 ${trusted ? '' : '<button class="ua-mini ua-confirm" type="button" data-action="confirm-release" title="确认后会预先勾选可以填的项，表单旁也会出现一键填入">就是这张</button>'}
@@ -5652,7 +5791,7 @@
                         ${mine && !titleOk ? `<span class="ua-track-local">本地：${escapeArtistHtml(mine.title)}</span>` : ''}
                         ${styleDiff ? `<span class="ua-track-local ua-track-style">本地：${escapeArtistHtml(mine.title)}（大小写或标点不同）</span>` : ''}
                         ${mine && map.weak.has(index) ? '<span class="ua-track-local">仅按位置暂配，请逐首核对；不会批量采用</span>' : ''}
-                        ${!mine ? '<span class="ua-track-local">本地没有对应曲目</span>' : ''}
+                        ${!mine ? '<span class="ua-track-local">' + (map.conflicts.has(index) ? '曲名与顺序冲突，未自动配对' : '本地没有对应曲目') + '</span>' : ''}
                     </span>
                     <span class="ua-track-time" title="${mine?.duration ? `本地 ${formatSeconds(mine.duration)}` : ''}">${formatSeconds(track.duration) || '–'}${timeOk === false ? ` <b>本地 ${formatSeconds(mine.duration)}</b>` : ''}</span>
                     ${adopt}
@@ -5682,7 +5821,7 @@
         const trackRows = !local.length ? rows.map(row => row.html).join('')
             : otherRows.map(row => row.html).join('') + (okRows.length ? `<details class="ua-more ua-ok-fold"${otherRows.length ? '' : ' open'}><summary>${otherRows.length ? `其余 ${okRows.length} 首一致` : `全部 ${okRows.length} 首一致`}</summary>${okRows.map(row => row.html).join('')}</details>` : '');
         const trackSummary = summaryParts.length ? `<div class="ua-track-summary" data-state="${otherRows.length ? 'warn' : 'ok'}">${escapeArtistHtml(summaryParts.join(' · '))}${titleDiffs > 1 ? `<button class="ua-mini" type="button" data-action="adopt-title" data-index="all">全部采用资料库曲名（${titleDiffs}）</button>` : ''}</div>` : '';
-        return { trackSummary, trackRows, tracks, local };
+        return { trackSummary, trackRows, tracks, local, alignment: map };
     }
 
     function genreRowMarkup(release, basis) {
@@ -6540,7 +6679,7 @@
         return `
             <div class="ua-head" data-role="drag-handle" title="拖动可移动面板，双击恢复停靠">
                 <div class="ua-logo ua-logo-ua">UA</div>
-                <div class="ua-title">上传助手<span class="ua-ver">${escapeArtistHtml(UA_VERSION)}</span></div>
+                <div class="ua-title">上传助手<span class="ua-ver">${escapeArtistHtml(UA_DISPLAY_VERSION)}</span></div>
                 <button class="ua-new-btn" type="button" data-action="new-upload" title="选专辑文件夹新建上传（每张专辑一个新标签页），或直接打开空白上传页。Shift+点击：按艺人打开">＋ 新建上传</button>
                 <button class="ua-kbd" type="button" data-action="palette" title="快速操作：搜索资料、跳转到表单项、所有命令">${mac ? '⌘K' : 'Ctrl K'}</button>
                 <button class="ua-icon-btn" type="button" data-action="settings" title="设置、艺人库与页面自检" aria-label="设置">⚙</button>
@@ -7687,19 +7826,109 @@
         try { localStorage.setItem(LOSSLESS_SUBMITTED_KEY, JSON.stringify(map)); } catch (error) { /* storage full */ }
     }
 
-    async function fetchAlbumSongs(albumId) {
-        const response = await fetch(`/api/album/${albumId}`, { credentials: 'include' });
-        const raw = await response.json();
-        if (raw?.code !== 200) throw new Error(`网易云返回 ${raw?.code ?? response.status}`);
+    const losslessAlbumRequests = new Map();
+
+    async function losslessMetadata(path) {
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 4500);
+        try {
+            const response = await fetch(path, { credentials: 'include', signal: controller.signal });
+            if (!response.ok) throw new Error(`网易云 HTTP ${response.status}`);
+            const raw = await response.json();
+            if (raw?.code !== 200) throw new Error(`网易云返回 ${raw?.code ?? response.status}`);
+            return raw;
+        } finally {
+            clearTimeout(timeout);
+        }
+    }
+
+    function applyModernAudioQuality(raw, songs) {
+        const privileges = new Map((Array.isArray(raw.privileges) ? raw.privileges : []).map(value => [String(value?.id), value]));
+        const tracks = new Map();
+        for (const list of [raw.album?.songs, raw.songs]) {
+            if (!Array.isArray(list)) continue;
+            for (const track of list) {
+                if (track?.id == null) continue;
+                const key = String(track.id);
+                if (!tracks.has(key)) tracks.set(key, []);
+                tracks.get(key).push(track);
+            }
+        }
+        for (const song of songs) {
+            if (song.lossless === true) continue;
+            const key = String(song.id);
+            const editions = tracks.get(key) || [];
+            for (const track of editions) {
+                const caps = [track.privilege?.maxBrLevel, privileges.get(key)?.maxBrLevel];
+                const hi = Number(track.hr?.br) > 0;
+                if (hi || Number(track.sq?.br) > 0 || caps.includes('lossless')) {
+                    song.lossless = true;
+                    song.quality = hi ? 'Hi-Res' : '无损';
+                    if (hi) break;
+                } else {
+                    const cap = caps.filter(Boolean);
+                    // A positive lossy rendition is not a ceiling. Require a
+                    // matching ID, an explicit catalog ceiling and explicit null tiers.
+                    if (song.lossless !== true && track.sq === null && track.hr === null
+                        && Number(track.h?.br || track.m?.br || track.l?.br) > 0
+                        && cap.length && cap.every(level => ['standard', 'higher', 'exhigh'].includes(level))) song.lossless = false;
+                }
+            }
+        }
+    }
+
+    async function readAlbumSongs(albumId) {
+        const raw = await losslessMetadata(`/api/album/${albumId}`);
         const album = raw.album || {};
         const list = album.songs?.length ? album.songs : raw.songs || [];
-        return {
-            name: normalizeText(album.name),
-            songs: list.map(song => ({
-                id: song.id, name: normalizeText(song.name), no: Number(song.no) || 0, disc: Number(song.disc) || 1,
-                duration: Number(song.duration || song.dt) || 0, quality: audioQualityLabel(song), lossless: songHasLossless(song)
-            }))
-        };
+        const songs = list.map(song => ({
+            id: song.id, name: normalizeText(song.name), no: Number(song.no) || 0, disc: Number(song.disc) || 1,
+            duration: Number(song.duration || song.dt) || 0, quality: audioQualityLabel(song), lossless: songHasLossless(song) ? true : null
+        }));
+        const unconfirmed = songs.filter(song => song.lossless === null);
+        if (unconfirmed.length) {
+            try { applyModernAudioQuality(await losslessMetadata(`/api/v1/album/${albumId}`), unconfirmed); }
+            catch (error) { log('Lossless', 'Album quality metadata unavailable', error); }
+            const remaining = unconfirmed.filter(song => song.lossless === null);
+            const ids = [...new Set(remaining.map(song => String(song.id)).filter(id => /^\d+$/.test(id)))];
+            // Batch by ID (not row order), keeping query lengths bounded.
+            for (let i = 0; i < ids.length; i += 60) {
+                const batch = ids.slice(i, i + 60);
+                try {
+                    const c = encodeURIComponent(JSON.stringify(batch.map(id => ({ id }))));
+                    applyModernAudioQuality(await losslessMetadata(`/api/v3/song/detail?c=${c}`), remaining);
+                } catch (error) {
+                    log('Lossless', 'Song quality metadata unavailable', error);
+                    break;
+                }
+            }
+        }
+        return { name: normalizeText(album.name), songs };
+    }
+
+    function fetchAlbumSongs(albumId) {
+        const key = String(albumId);
+        const existing = losslessAlbumRequests.get(key);
+        if (existing && existing.until > Date.now()) return existing.promise;
+        const entry = { until: Infinity, promise: null };
+        entry.promise = readAlbumSongs(albumId).then(value => {
+            entry.until = Date.now() + (value.songs.some(song => song.lossless === null) ? 15000 : 90000);
+            return value;
+        }, error => {
+            losslessAlbumRequests.delete(key);
+            throw error;
+        });
+        losslessAlbumRequests.set(key, entry);
+        return entry.promise;
+    }
+
+    function losslessSummary(songs) {
+        const missing = songs.filter(song => song.lossless === false).length;
+        const unknown = songs.filter(song => song.lossless === null).length;
+        const parts = [];
+        if (missing) parts.push(`${missing} 首没有无损`);
+        if (unknown) parts.push(`${unknown} 首音质待核对`);
+        return parts.join(' · ') || '都已有无损';
     }
 
     function bootAlbumPage() {
@@ -7722,8 +7951,7 @@
             button.addEventListener('click', () => openLosslessDialog(albumId));
             wiki.insertAdjacentElement('afterend', button);
             fetchAlbumSongs(albumId).then(({ songs }) => {
-                const missing = songs.filter(song => !song.lossless).length;
-                if (songs.length) button.textContent = missing ? `替换无损音源 · ${missing} 首没有无损` : '替换无损音源 · 都已有无损';
+                if (songs.length) button.textContent = `替换无损音源 · ${losslessSummary(songs)}`;
             }).catch(() => {});
             return true;
         };
@@ -7747,8 +7975,9 @@
             ${R}[hidden]{display:none}
             ${R} *{box-sizing:border-box;letter-spacing:0}
             ${R} button,${R} select,${R} input{font:inherit;color:inherit}
-            ${R} .ul-card{width:min(980px,calc(100vw - 40px));max-height:calc(100% - 32px);display:flex;flex-direction:column;overflow:hidden;
+            ${R} .ul-card{width:min(980px,calc(100vw - 40px));max-height:calc(100% - min(32px,4%));display:flex;flex-direction:column;overflow:auto;
             border-radius:12px;background:var(--ua-bg);box-shadow:0 18px 48px rgba(15,23,42,.28)}
+            ${R} .ul-head,${R} .ul-foot{flex-shrink:0}
             ${R} .ul-head{display:flex;align-items:center;gap:8px;padding:14px 12px 6px 16px}
             ${R} .ul-title{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:14px;font-weight:600}
             ${R} .ul-album{margin-left:8px;color:var(--ua-sub);font-weight:400}
@@ -7762,7 +7991,7 @@
             ${R} .ul-btn:disabled{opacity:.45;cursor:default}
             ${R} .ul-primary{border-color:var(--ua-accent);background:var(--ua-accent);color:#fff}
             ${R} .ul-primary:hover:not(:disabled){color:#fff;filter:brightness(.94)}
-            ${R} .ul-wrap{flex:1;min-height:120px;overflow:auto;margin:0 16px;border:1px solid var(--ua-border);border-radius:8px}
+            ${R} .ul-wrap{flex:1;min-height:0;overflow:auto;margin:0 16px;border:1px solid var(--ua-border);border-radius:8px}
             ${R} table{width:100%;border-collapse:collapse;table-layout:fixed}
             ${R} th{position:sticky;top:0;z-index:1;padding:7px 8px;border-bottom:1px solid var(--ua-border);background:var(--ua-soft);color:var(--ua-sub);font-size:12px;font-weight:500;text-align:left}
             ${R} td{padding:7px 8px;border-bottom:1px solid var(--ua-border);vertical-align:top}
@@ -7798,17 +8027,75 @@
         (document.head || document.documentElement).append(style);
     }
 
+    function losslessInsets(height, frame, viewport, header, player) {
+        const clamp = value => Math.max(0, Math.min(height, value));
+        const topEdge = Math.max(frame.top, viewport.top);
+        const bottomEdge = Math.max(topEdge, Math.min(frame.bottom, viewport.bottom));
+        const coverTop = header && header.top <= topEdge + 1 && header.bottom > topEdge ? header.bottom : topEdge;
+        const coverBottom = player && player.bottom >= bottomEdge - 1 && player.top < bottomEdge ? player.top : bottomEdge;
+        const top = clamp(Math.ceil(Math.min(bottomEdge, coverTop) - frame.top));
+        const bottom = Math.min(height - top, clamp(Math.ceil(frame.bottom - Math.max(topEdge, coverBottom))));
+        return { top, bottom };
+    }
+
     function updateLosslessInsets() {
         let top = 0;
         let bottom = 0;
         try {
-            const doc = window.top.document;
-            top = Math.ceil(doc.querySelector('.g-topbar')?.getBoundingClientRect().bottom || 0);
-            const player = doc.querySelector('.m-playbar')?.getBoundingClientRect();
-            if (player) bottom = Math.max(0, Math.ceil(window.top.innerHeight - player.top));
+            const shell = window.top;
+            const doc = shell.document;
+            const vv = shell.visualViewport;
+            const viewTop = vv?.offsetTop || 0;
+            const viewport = { top: viewTop, bottom: Math.min(shell.innerHeight, viewTop + (vv?.height ?? shell.innerHeight)) };
+            const rect = window.frameElement?.getBoundingClientRect();
+            const frame = rect ? { top: rect.top + window.frameElement.clientTop, bottom: rect.top + window.frameElement.clientTop + window.innerHeight }
+                : { top: 0, bottom: window.innerHeight };
+            ({ top, bottom } = losslessInsets(window.innerHeight, frame, viewport,
+                doc.querySelector('.g-topbar')?.getBoundingClientRect(),
+                doc.querySelector('.m-playbar')?.getBoundingClientRect()));
         } catch (error) { /* top window not reachable */ }
-        document.documentElement.style.setProperty('--ul-top', `${top}px`);
-        document.documentElement.style.setProperty('--ul-bottom', `${bottom}px`);
+        const style = document.documentElement.style;
+        if (style.getPropertyValue('--ul-top') !== `${top}px`) style.setProperty('--ul-top', `${top}px`);
+        if (style.getPropertyValue('--ul-bottom') !== `${bottom}px`) style.setProperty('--ul-bottom', `${bottom}px`);
+    }
+
+    function watchLosslessInsets() {
+        let raf = null;
+        const refresh = () => {
+            if (raf !== null) return;
+            raf = window.requestAnimationFrame(() => {
+                raf = null;
+                if (lossless.root) updateLosslessInsets();
+            });
+        };
+        const targets = new Set([window, window.visualViewport]);
+        let observer;
+        try {
+            const shell = window.top;
+            const doc = shell.document;
+            targets.add(shell);
+            targets.add(shell.visualViewport);
+            if (typeof ResizeObserver !== 'undefined') {
+                observer = new ResizeObserver(refresh);
+                for (const element of [window.frameElement, doc.querySelector('.g-topbar'), doc.querySelector('.m-playbar')]) {
+                    if (element) observer.observe(element);
+                }
+            }
+        } catch (error) { /* top window not reachable */ }
+        targets.delete(undefined);
+        targets.delete(null);
+        for (const target of targets) {
+            target.addEventListener('resize', refresh);
+            target.addEventListener('scroll', refresh, true);
+        }
+        return () => {
+            if (raf !== null) window.cancelAnimationFrame(raf);
+            observer?.disconnect();
+            for (const target of targets) {
+                target.removeEventListener('resize', refresh);
+                target.removeEventListener('scroll', refresh, true);
+            }
+        };
     }
 
     async function openLosslessDialog(albumId) {
@@ -7853,6 +8140,7 @@
         document.body.append(root);
         Object.assign(lossless, { albumId, albumName: '', rows: [], files: [], fileSeq: 0, fileNote: '', note: '', uploading: false, submitting: false, reading: false, root, viewing: null, closeArmed: 0, session: lossless.session + 1 });
         const session = lossless.session;
+        lossless.stopInsets = watchLosslessInsets();
         bindLosslessDialog(root);
         renderLossless('正在读取曲目…');
         try {
@@ -7861,7 +8149,7 @@
             const submitted = losslessSubmittedMap();
             lossless.albumName = album.name;
             lossless.rows = album.songs.map(song => ({
-                session, song, checked: !song.lossless && !submitted[song.id], submittedAt: submitted[song.id]?.at || 0, fileKey: '', match: null,
+                session, song, checked: song.lossless === false && !submitted[song.id], submittedAt: submitted[song.id]?.at || 0, fileKey: '', match: null,
                 manual: false, status: 'idle', progress: '', error: '', uncertain: false, frame: null, updates: [], markup: ''
             }));
             renderLossless(album.songs.length ? '' : '这张专辑没有曲目');
@@ -8003,6 +8291,7 @@
             if (entry.info.ext === 'm4a') warnings.push('M4A 要是 ALAC 才是无损');
         }
         if (song.lossless && row.checked) warnings.push('这首已有无损');
+        if (song.lossless === null && row.checked) warnings.push('无损未确认，请先核对');
         const options = ['<option value="">（不替换）</option>']
             .concat(lossless.files.map(item => `<option value="${escapeArtistHtml(item.key)}"${item.key === row.fileKey ? ' selected' : ''}>${escapeArtistHtml(losslessFileLabel(item))}</option>`)).join('');
         const fileMeta = warnings.length ? `<div class="ul-meta ul-warn">${escapeArtistHtml(warnings.join('；'))}</div>`
@@ -8013,7 +8302,7 @@
         return `<tr data-id="${id}" class="ul-row is-${row.status}${row.checked ? '' : ' is-off'}">`
             + `<td class="ul-c-check"><input type="checkbox" data-act="check" data-id="${id}"${row.checked ? ' checked' : ''}${locked ? ' disabled' : ''} aria-label="替换这首"></td>`
             + `<td class="ul-c-no">${lossless.multiDisc ? `${song.disc}-` : ''}${song.no || index + 1}</td>`
-            + `<td class="ul-c-name"><div class="ul-name" title="${escapeArtistHtml(song.name)}">${escapeArtistHtml(song.name)}</div><div class="ul-meta">${formatSeconds(song.duration / 1000)} · 现在 ${escapeArtistHtml(song.quality)}</div></td>`
+            + `<td class="ul-c-name"><div class="ul-name" title="${escapeArtistHtml(song.name)}">${escapeArtistHtml(song.name)}</div><div class="ul-meta">${formatSeconds(song.duration / 1000)} · 现在 ${escapeArtistHtml(song.quality)}${song.lossless === null ? ' · 无损待核对' : ''}</div></td>`
             + `<td class="ul-c-file"><select data-act="file" data-id="${id}"${locked || !lossless.files.length ? ' disabled' : ''} aria-label="对应的无损文件">${options}</select>${fileMeta}</td>`
             + `<td class="ul-c-state"><span class="ul-state" title="${escapeArtistHtml(losslessRowStatus(row))}">${escapeArtistHtml(losslessRowStatus(row))}</span>${actions.join('')}</td>`
             + '</tr>';
@@ -8063,7 +8352,7 @@
         submit.title = toSubmit ? `逐首点这 ${toSubmit} 首资料页上的“提交审核”` : '先上传，再提交';
         for (const button of root.querySelectorAll('[data-act="pick-files"], [data-act="pick-folder"]')) button.disabled = lossless.reading;
         const count = status => lossless.rows.filter(row => row.status === status).length;
-        const parts = [`${lossless.rows.length} 首，${lossless.rows.filter(row => !row.song.lossless).length} 首没有无损`];
+        const parts = [`${lossless.rows.length} 首，${losslessSummary(lossless.rows.map(row => row.song))}`];
         if (count('ready')) parts.push(`${count('ready')} 首待提交`);
         if (count('done')) parts.push(`${count('done')} 首已提交`);
         if (count('error')) parts.push(`${count('error')} 首失败`);
@@ -8456,6 +8745,8 @@
         }
         hideLosslessFrame(false);
         for (const row of lossless.rows) closeSongFrame(row);
+        lossless.stopInsets?.();
+        lossless.stopInsets = null;
         lossless.root?.remove();
         lossless.root = null;
         document.getElementById(`${LOSSLESS_ID}-frames`)?.remove();
@@ -9075,13 +9366,22 @@
     // them, the pick is cleared and you choose.
     function settleLibraryChoice(item) {
         const lib = item.library;
-        if (!lib || lib.tier !== 'name' || item.chosenId !== lib.id) return '';
+        if (!lib || lib.tier !== 'name' || item.chosenId !== lib.id || item.manualChosen) return '';
         const evidence = candidate => (candidate?.albumOverlap?.length || 0) + (candidate?.trackOverlap?.length || 0);
         const mine = (item.candidates || []).find(candidate => candidate.id === lib.id);
         const rival = (item.candidates || []).filter(candidate => candidate.id !== lib.id).sort((a, b) => evidence(b) - evidence(a))[0];
         const have = evidence(mine);
         const other = evidence(rival);
-        if (have >= 1 && have >= other) {
+        const unresolved = item.duplicatePages || item.worksUnconfirmed || item.discogsFailed
+            || item.artistSearchPartial || item.libraryCoveragePartial || (have > 0 && have === other);
+        if (unresolved) {
+            lib.verdict = 'review';
+            item.chosenId = null;
+            item.chosenName = '';
+            item.autoChosen = false;
+            if (item.confidence === 'high') item.confidence = 'medium';
+            item.note = [item.note, '艺人库的同名记录仅供参考，本次还不能确认，请自己选。'].filter(Boolean).join(' ');
+        } else if (have >= 1 && have > other) {
             lib.verdict = 'confirmed';
             item.confidence = 'high';
         } else if (other >= 1 && other > have) {
@@ -9314,8 +9614,9 @@
                 const works = await discogsWorksAround(id).catch(() => { failed = true; return []; });
                 if (touchesAlbum(works)) fits.push(id);
             }
-            // A failed request proves nothing: keep it out of the cache.
-            return { id: fits.length === 1 ? fits[0] : null, failed, partial: failed && fits.length !== 1 };
+            // Keep the existing bounded sample. Names outside these four
+            // were not read, which is not a failed work-list request.
+            return { id: !failed && fits.length === 1 ? fits[0] : null, failed, partial: failed };
         });
         if (item) {
             if (picked.id) item.discogsPicked = ids.length;
@@ -9851,9 +10152,13 @@
         try {
             for (let offset = 0; offset < 500; offset += 100) {
                 const page = await getPage(offset);
-                const list = page?.songs || [];
+                const list = page?.songs;
+                if ((page?.code != null && Number(page.code) !== 200) || !Array.isArray(list)
+                    || list.some(song => !normalizeText(song?.name)) || (page.more && !list.length)) {
+                    throw new Error('网易云艺人曲目返回不完整');
+                }
                 songs.push(...list.map(song => normalizeText(song.name)));
-                if (!page?.more || !list.length) break;
+                if (!page.more) break;
                 if (offset === 400) songs.sampled = true;
             }
         } catch (error) {
@@ -10024,17 +10329,36 @@
     // many artists have no MusicBrainz entry or no links, so it only adds.
     function mbCreditFor(item) {
         if (item.mbid) return item.mbid;
+        if (item.sharedCreditName) return '';
         const ctx = discogsAlbumContext();
-        const names = new Set([item.name, ...item.aliases].map(normalizeArtistName));
-        const albumKeys = new Set(titleKeys(ctx.album));
-        for (const release of state.discogs.releases.values()) {
-            if (release.source !== 'musicbrainz' || !titleKeys(release.title).some(key => albumKeys.has(key))) continue;
-            if (ctx.tracks.length && Math.abs(discogsTracks(release).length - ctx.tracks.length) > 2) continue;
-            const credits = [...(release.artists || []), ...(release.tracklist || []).flatMap(track => track.artists || [])];
-            const hit = credits.find(artist => artist.mbid && names.has(normalizeArtistName(artist.name)));
-            if (hit) return hit.mbid;
+        const names = new Set([item.name, ...(item.aliases || [])].map(normalizeArtistName));
+        const group = computeMergeGroup();
+        if (!group) return '';
+        const selectedTracks = discogsTracks(group.primary);
+        const refs = selectedTracks.length ? selectedTracks : tagOrderTracks(ctx.tracks);
+        const key = track => normalizeForMatch(track?.title);
+        const isAlbum = item.roles?.has('album');
+        const trackIds = item.roles?.has('track') ? item.tracks || [] : [];
+        const ids = new Set();
+        const collect = credits => {
+            for (const artist of credits || []) if (artist.mbid && [artist.name, artist.anv].some(name => names.has(normalizeArtistName(name)))) ids.add(artist.mbid);
+        };
+        for (const { release } of group.members) {
+            if (release.source !== 'musicbrainz') continue;
+            const remote = discogsTracks(release);
+            // A group is a useful shortlist, but equal counts alone cannot bind a person's identity.
+            const hits = (track, index) => key(track) && !genericTrackTitle(key(track))
+                && remote.filter(r => key(r) === key(track)).length === 1
+                && refs.filter(r => key(r) === key(track)).length === 1
+                && (!track.duration || !remote[index]?.duration || Math.abs(track.duration - remote[index].duration) <= 5);
+            if (release !== group.primary && !refs.some((track, index) => key(track) === key(remote[index]) && hits(track, index))) continue;
+            if (isAlbum) collect(release.artists);
+            for (const i of trackIds) {
+                const j = remote.findIndex(track => key(track) === key(refs[i]));
+                if (j >= 0 && hits(refs[i], j)) collect(remote[j].artistRefs);
+            }
         }
-        return '';
+        return ids.size === 1 ? [...ids][0] : '';
     }
 
     async function mbArtistLinks(mbid) {
@@ -10175,6 +10499,8 @@
             const mbid = state.discogs.musicbrainz !== false ? mbCreditFor(item) : '';
             if (mbid) item.mb = await mbArtistLinks(mbid).catch(() => null);
             const found = await neteaseCandidates(item.name);
+            item.artistSearchPartial = Boolean(found.partial);
+            item.libraryCoveragePartial = false;
             item.note = found.partial ? '网易云艺人搜索没有结果，综合搜索又被限流了。稍后可以用下方的“换个名字搜索”再试。' : '';
             const candidates = found.map(candidate => ({ ...candidate }));
             // MusicBrainz aliases in another script ("Kilo" ↔ "キロ") find pages
@@ -10225,7 +10551,8 @@
             const nearName = item.candidates.filter(candidate => candidate.nameMatch && !fullName(candidate));
             const wanted = [...new Set([...(lib ? [lib] : []), ...searchOrder.slice(0, 4), ...sameName.slice(0, 16), ...nearName.slice(0, Math.max(2, 4 - sameName.length))].map(entry => entry.id))];
             const albumLoads = new Map();
-            const loadAlbums = ids => { for (const id of ids) if (!albumLoads.has(id)) albumLoads.set(id, neteaseAlbums(id).catch(() => [])); };
+            const getAlbums = id => neteaseAlbums(id).catch(() => Object.assign([], { partial: true }));
+            const loadAlbums = ids => { for (const id of ids) if (!albumLoads.has(id)) albumLoads.set(id, getAlbums(id)); };
             loadAlbums(searchOrder.slice(0, 4).map(entry => entry.id));
             let works = [];
             // MusicBrainz credits this artist on this album and links one Discogs page.
@@ -10299,9 +10626,11 @@
             const toCheck = (works.length ? wanted : searchOrder.slice(0, 4).map(entry => entry.id))
                 .map(id => item.candidates.find(candidate => candidate.id === id)).filter(Boolean);
             const albumsOf = new Map();
+            item.libraryCoveragePartial = item.candidates.some(candidate => fullName(candidate) && !toCheck.includes(candidate));
             for (const candidate of toCheck) {
                 if (isCancelled()) return;
-                const albums = await (albumLoads.get(candidate.id) || neteaseAlbums(candidate.id).catch(() => []));
+                const albums = await (albumLoads.get(candidate.id) || getAlbums(candidate.id));
+                if (albums.partial && (fullName(candidate) || candidate.id === lib?.id)) item.libraryCoveragePartial = true;
                 albumsOf.set(candidate.id, albums);
                 if (albums.meta) {
                     candidate.trans ||= albums.meta.trans;
@@ -10312,34 +10641,64 @@
                 candidate.hasCurrentAlbum = albums.some(album => titleKeys(album.name).some(key => currentAlbum.has(key)));
             }
             const sourceOfWork = work => work.source || (item.worksSource.includes('Discogs') ? 'Discogs' : item.worksSource) || 'Discogs';
-            const overlapWith = (candidate, list) => {
-                const keys = new Map();
-                for (const work of list) for (const key of titleKeys(work.title)) { if (!keys.has(key)) keys.set(key, []); keys.get(key).push(work); }
-                const strong = new Set();
-                const gap = new Map();
-                for (const album of albumsOf.get(candidate.id) || []) {
-                    const matches = titleKeys(album.name).filter(key => keys.has(key) && !currentAlbum.has(key)).flatMap(key => keys.get(key));
-                    if (!matches.length) continue;
-                    strong.add(album.name);
-                    if (!matches.some(work => overlapYearFits(work, album)) && !gap.has(album.name)) gap.set(album.name, `${album.name}（网易云 ${album.year} · ${sourceOfWork(matches[0])} ${matches.map(work => work.year).filter(Boolean)[0] || '?'}）`);
+            // Work titles may have edition suffixes and equivalent written forms. Use
+            // one group per work on each side, then match the groups one to one.
+            const titleGroups = (records, title) => {
+                const groupByKey = new Map();
+                const groups = new Set();
+                for (const record of records) {
+                    const keys = titleKeys(title(record)).filter(key => !currentAlbum.has(key));
+                    if (!keys.length) continue;
+                    const existing = [...new Set(keys.map(key => groupByKey.get(key)).filter(Boolean))];
+                    const group = existing.shift() || { keys: new Set(), records: [] };
+                    groups.add(group);
+                    for (const other of existing) {
+                        for (const key of other.keys) { group.keys.add(key); groupByKey.set(key, group); }
+                        group.records.push(...other.records);
+                        groups.delete(other);
+                    }
+                    for (const key of keys) { group.keys.add(key); groupByKey.set(key, group); }
+                    group.records.push(record);
                 }
-                return { strong: [...strong], gap: [...gap.values()] };
+                return { groups, groupByKey };
+            };
+            const groupedWorks = new WeakMap();
+            const overlapWith = (candidate, list) => {
+                if (!groupedWorks.has(list)) groupedWorks.set(list, titleGroups(list, work => work.title).groupByKey);
+                const workByKey = groupedWorks.get(list);
+                const { groups: albumGroups } = titleGroups(albumsOf.get(candidate.id) || [], album => album.name);
+                const assigned = new Map();
+                const assign = (album, seen) => {
+                    for (const work of album.matches) {
+                        if (seen.has(work)) continue;
+                        seen.add(work);
+                        if (!assigned.has(work) || assign(assigned.get(work), seen)) {
+                            assigned.set(work, album);
+                            return true;
+                        }
+                    }
+                    return false;
+                };
+                for (const group of albumGroups) {
+                    group.matches = [...new Set([...group.keys].map(key => workByKey.get(key)).filter(Boolean))];
+                    assign(group, new Set());
+                }
+                const strong = [];
+                const gap = [];
+                for (const [work, group] of assigned) {
+                    const album = group.records.find(album => work.records.some(entry => overlapYearFits(entry, album))) || group.records[0];
+                    strong.push(album.name);
+                    if (!work.records.some(entry => overlapYearFits(entry, album))) {
+                        gap.push(`${album.name}（网易云 ${album.year} · ${sourceOfWork(work.records[0])} ${work.records.map(entry => entry.year).filter(Boolean)[0] || '?'}）`);
+                    }
+                }
+                return { strong, gap };
             };
             const compare = () => {
-                const workKeys = new Map();
-                for (const work of works) for (const key of titleKeys(work.title)) { if (!workKeys.has(key)) workKeys.set(key, []); workKeys.get(key).push(work); }
                 for (const candidate of toCheck) {
-                    const strong = new Set();
-                    const weak = new Map();
-                    for (const album of albumsOf.get(candidate.id) || []) {
-                        const matches = titleKeys(album.name).filter(key => workKeys.has(key) && !currentAlbum.has(key)).flatMap(key => workKeys.get(key));
-                        if (!matches.length) continue;
-                        strong.add(album.name);
-                        if (!matches.some(work => overlapYearFits(work, album)) && !weak.has(album.name)) weak.set(album.name, `${album.name}（网易云 ${album.year} · ${sourceOfWork(matches[0])} ${matches.map(work => work.year).filter(Boolean)[0] || '?'}）`);
-                    }
-                    candidate.albumOverlap = [...strong];
-                    // Shown, not weighed: a gap of years may be a reissue as easily as a namesake.
-                    candidate.albumYearGap = [...weak.values()];
+                    const result = overlapWith(candidate, works);
+                    candidate.albumOverlap = result.strong;
+                    candidate.albumYearGap = result.gap;
                     candidate.albumOverlapWeak = [];
                 }
                 scoreArtistCandidates(item);
@@ -10634,6 +10993,7 @@
                 item.trackProgress = { done, total };
                 candidate.songCount = songs.length;
                 if (songs.length && !songs.partial && !songs.sampled && referenceTitleCount(fullTitles)) candidate.trackEvidenceChecked = true;
+                else delete candidate.trackEvidenceChecked;
                 addTrackEvidence(candidate, songs, key => (titles.has(key) ? key : cutNames.find(entry => key.startsWith(entry.key))?.key || ''));
                 renderArtistCheck();
             }
@@ -10776,7 +11136,7 @@
         const numbers = pending.map(entry => entry.index + 1);
         const which = numbers.length ? `第 ${numbers.length > 6 ? `${numbers.slice(0, 5).join('、')}… 等 ${numbers.length}` : numbers.join('、')} 首` : '';
         const why = names.length ? `${names.slice(0, 3).join('、')}${names.length > 3 ? ` 等 ${names.length} 位` : ''}还没在“艺人”里选定` : '没有可用的艺人';
-        const strays = unpaired.length ? `${unpaired.length} 首在${sourceNameOf(release)}里没有对应，没有改` : '';
+        const strays = unpaired.length ? `${unpaired.length} 首在${sourceNameOf(release)}里没有可靠对应，没有改` : '';
         const rest = [pending.length ? `${which}没写入：${why}` : '', strays].filter(Boolean).join('；');
         showToast(updated ? `已写入 ${updated} 首曲目的艺人${rest ? `；${rest}` : ''}` : rest || '曲目艺人已经和选定的一致，不用再写', updated ? 'success' : 'info', 6000);
     }
@@ -10884,7 +11244,7 @@
         return next;
     }
 
-    const updateCheckEnabled = () => state.defaults?.updateCheck !== false && feedbackRepoReady();
+    const updateCheckEnabled = () => !UA_REVIEW_BUILD && state.defaults?.updateCheck !== false && feedbackRepoReady();
     const updateInstallUrl = () => `https://github.com/${FEEDBACK_REPO}/releases/latest/download/Upload-Assistant.user.js`;
 
     function releaseFromGithub(raw) {
@@ -10896,7 +11256,7 @@
 
     // force: the "现在检查" button (ignores the interval and the switch).
     async function checkForUpdate({ force = false, fetchImpl = (...args) => fetch(...args), now = Date.now() } = {}) {
-        if (!feedbackRepoReady() || (!force && !updateCheckEnabled())) return null;
+        if (UA_REVIEW_BUILD || !feedbackRepoReady() || (!force && !updateCheckEnabled())) return null;
         const saved = readUpdateState();
         const wait = saved.failed ? UPDATE_RETRY : UPDATE_INTERVAL;
         const last = Number(saved.checkedAt) || 0;
@@ -10921,6 +11281,7 @@
     }
 
     function pendingUpdate(saved = readUpdateState()) {
+        if (UA_REVIEW_BUILD) return null;
         if ((!updateCheckEnabled() && state.manualUpdateVersion !== saved.latest) || !saved.latest || compareVersions(saved.latest, UA_VERSION) <= 0) return null;
         if (saved.dismissed && compareVersions(saved.dismissed, saved.latest) >= 0) return null;
         return { version: saved.latest, url: saved.url || `https://github.com/${FEEDBACK_REPO}/releases/latest` };
@@ -10948,6 +11309,7 @@
     }
 
     async function checkForUpdateNow(button) {
+        if (UA_REVIEW_BUILD) return showToast('本地试用包不检查正式版更新', 'info');
         if (button) { button.disabled = true; button.textContent = '检查中…'; }
         try {
             const saved = await checkForUpdate({ force: true });
@@ -10971,6 +11333,7 @@
     }
 
     function scheduleUpdateCheck() {
+        if (UA_REVIEW_BUILD) return;
         renderUpdateNotice();
         if (state.updateCheckScheduled) return;
         state.updateCheckScheduled = true;
@@ -12216,7 +12579,7 @@
         return `
             <div class="ua-head" data-role="drag-handle" title="拖动可移动面板，双击恢复停靠">
                 <button class="ua-icon-btn ua-back" type="button" data-action="back" title="返回上传助手" aria-label="返回">←</button>
-                <div class="ua-title">设置<span class="ua-ver">上传助手 ${escapeArtistHtml(UA_VERSION)}</span></div>
+                <div class="ua-title">设置<span class="ua-ver">上传助手 ${escapeArtistHtml(UA_DISPLAY_VERSION)}</span></div>
                 <button class="ua-icon-btn" type="button" data-action="close" title="收起为悬浮按钮" aria-label="收起面板">—</button>
             </div>
             <div class="ua-steps" role="tablist">
@@ -12683,7 +13046,7 @@
             <div class="ua-group-title">更新</div>
             ${toggle('updateCheck', '有新版本时在面板顶部提醒')}
             <div class="ua-muted" style="margin:2px 0 6px 40px;font-size:12px;line-height:1.5">每 12 小时最多向 GitHub 问一次最新版本号，不带 Cookie，也不带页面上的任何内容。Tampermonkey 自己也会按设置检查更新，这里只是提醒。</div>
-            <div class="ua-flex" style="margin:0 0 6px 40px"><button class="ua-btn" type="button" data-action="update-check-now">现在检查</button><span class="ua-muted" style="font-size:12px">当前 ${escapeArtistHtml(UA_VERSION)}</span></div>
+            <div class="ua-flex" style="margin:0 0 6px 40px"><button class="ua-btn" type="button" data-action="update-check-now">现在检查</button><span class="ua-muted" style="font-size:12px">当前 ${escapeArtistHtml(UA_DISPLAY_VERSION)}</span></div>
             <div class="ua-group-title">专辑默认值</div>
             <div class="ua-field-grid">
                 <div class="ua-field"><label>类型</label><select class="ua-select" data-setting="albumType">

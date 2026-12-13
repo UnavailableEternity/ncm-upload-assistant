@@ -2,7 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
 
-const VERSION = '3.1.4';
+const VERSION = '3.1.5';
+const REVIEW_ONLY = process.argv.includes('--review-only');
 const root = path.resolve(import.meta.dirname, '..');
 const applicationPath = path.join(root, 'src', 'Upload-Assistant.application.js');
 const libraryPath = path.join(root, 'tools', 'jsmediatags-3.9.7.min.js');
@@ -14,7 +15,10 @@ const devBundlePath = path.join(root, 'outputs', 'Upload-Assistant-dev.page.js')
 // "owner/name" of the GitHub repository (UA_GITHUB_REPO=owner/name node tools/build-release.mjs).
 // Left as the placeholder, the links stay "UnavailableEternity/ncm-upload-assistant" for a later search-and-replace.
 const GITHUB_REPO = process.env.UA_GITHUB_REPO || 'UnavailableEternity/ncm-upload-assistant';
-const application = fs.readFileSync(applicationPath, 'utf8').replaceAll('UnavailableEternity/ncm-upload-assistant', GITHUB_REPO);
+const source = fs.readFileSync(applicationPath, 'utf8').replaceAll('UnavailableEternity/ncm-upload-assistant', GITHUB_REPO);
+const reviewMarker = 'const UA_REVIEW_BUILD = false;';
+if (REVIEW_ONLY && !source.includes(reviewMarker)) throw new Error('Local review build marker is missing');
+const application = REVIEW_ONLY ? source.replace(reviewMarker, 'const UA_REVIEW_BUILD = true;') : source;
 const bridge = fs.readFileSync(path.join(root, 'tools', 'cross-fetch-bridge.js'), 'utf8');
 const devLoaderPath = path.join(root, 'outputs', 'Upload-Assistant-Dev-Loader.user.js');
 const DEV_LOADER_VERSION = '0.4.1';
@@ -24,15 +28,15 @@ const license = fs.readFileSync(licensePath, 'utf8')
     .replaceAll('*/', '* /');
 
 const metadata = `// ==UserScript==
-// @name         Upload Assistant
-// @namespace    https://github.com/${GITHUB_REPO}
+// @name         ${REVIEW_ONLY ? 'Upload Assistant - Astra Review (local)' : 'Upload Assistant'}
+// @namespace    https://github.com/${GITHUB_REPO}${REVIEW_ONLY ? '/astra-review-local' : ''}
 // @version      ${VERSION}
 // @description  从音频标签自动填写网易云专辑资料，并管理、匹配和绑定 Artist ID
 // @author       Eternity
 // @homepageURL  https://github.com/${GITHUB_REPO}
 // @supportURL   https://github.com/${GITHUB_REPO}/issues
-// @updateURL    https://github.com/${GITHUB_REPO}/releases/latest/download/Upload-Assistant.meta.js
-// @downloadURL  https://github.com/${GITHUB_REPO}/releases/latest/download/Upload-Assistant.user.js
+// @updateURL    ${REVIEW_ONLY ? 'none' : `https://github.com/${GITHUB_REPO}/releases/latest/download/Upload-Assistant.meta.js`}
+// @downloadURL  ${REVIEW_ONLY ? 'none' : `https://github.com/${GITHUB_REPO}/releases/latest/download/Upload-Assistant.user.js`}
 // @license      MIT
 // @match        https://music.163.com/*
 // @run-at       document-idle
@@ -91,6 +95,14 @@ if (!application.includes('async function parseWav(file)')) throw new Error('Ran
 if (!application.includes('state.fileTagKeys.get(task.file)')) throw new Error('File-identity cache binding is missing');
 
 if (!application.includes('window.__uploadAssistantInstance')) throw new Error('Single-instance guard is missing');
+
+if (REVIEW_ONLY) {
+    const reviewPath = path.join(root, 'outputs', 'review', 'Upload-Assistant-Astra-Review.user.js');
+    fs.mkdirSync(path.dirname(reviewPath), { recursive: true });
+    fs.writeFileSync(reviewPath, release, 'utf8');
+    console.log(reviewPath);
+    process.exit(0);
+}
 
 const devLoader = `// ==UserScript==
 // @name         Upload Assistant Dev Loader

@@ -220,7 +220,7 @@ export async function runBandcamp(api) {
     const works = api.parseBandcampDiscography(read('bc-music-kodama.html'));
     assert.ok(works.length >= 10 && works.some(work => work.title === 'YGGDRASIL'), 'Discography lists album titles');
     const ctxA = { album: 'X', artist: 'Y', tracks: [{ duration: 181 }, { duration: 240 }] };
-    assert.equal(api.lookupCacheKey(ctxA), api.lookupCacheKey({ ...ctxA, tracks: [{ duration: 183 }, { duration: 241 }] }), 'Cache key tolerates a few seconds');
+    assert.notEqual(api.lookupCacheKey(ctxA), api.lookupCacheKey({ ...ctxA, tracks: [{ duration: 183 }, { duration: 241 }] }), 'Exact durations must distinguish editions');
     assert.notEqual(api.lookupCacheKey(ctxA), api.lookupCacheKey({ ...ctxA, tracks: [{ duration: 181 }] }));
     const trimmed = api.trimReleaseForCache({ ...soprano, notes: 'x'.repeat(5000), extraartists: [{ name: 'A' }] });
     assert.equal(trimmed.notes, undefined);
